@@ -51,5 +51,12 @@ jobs:
         if: ${{ steps.release.outputs.pr != '' }}
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          PR_NUMBER: ${{ fromJSON(steps.release.outputs.pr).number }}
-        run: gh pr merge --auto --squash "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}"
+          RELEASE_PR: ${{ steps.release.outputs.pr }}
+        run: |
+          set -Eeuo pipefail
+          number="$(jq -r '.number // empty' <<<"${RELEASE_PR}")"
+          if [ -z "${number}" ]; then
+            echo "::error::release-please reported a pull request but no number: ${RELEASE_PR}"
+            exit 1
+          fi
+          gh pr merge --auto --squash "${number}" --repo "${GITHUB_REPOSITORY}"
