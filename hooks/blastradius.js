@@ -456,7 +456,7 @@ function skillAnswer(hookPayload) {
 
 const READ_ONLY_GIT = new Set(['diff', 'log', 'show', 'status', 'rev-parse', 'merge-base', 'ls-files', 'ls-tree', 'blame', 'rev-list',
   'describe', 'cat-file', 'grep', 'shortlog', 'name-rev', 'for-each-ref', 'symbolic-ref']);
-const READ_ONLY_PROGRAMS = new Set(['ls', 'cat', 'head', 'tail', 'wc', 'grep', 'rg', 'find', 'sort', 'uniq', 'cut', 'diff', 'pwd',
+const READ_ONLY_PROGRAMS = new Set(['ls', 'cat', 'head', 'tail', 'wc', 'grep', 'rg', 'find', 'sort', 'cut', 'diff', 'pwd',
   'echo', 'printf', 'stat', 'file', 'basename', 'dirname', 'realpath', 'true', 'test', '[', 'get-childitem', 'get-content',
   'select-string', 'get-location', 'test-path', 'resolve-path']);
 const FIND_WRITES = new Set(['-delete', '-exec', '-execdir', '-ok', '-okdir', '-fprint', '-fprint0', '-fprintf', '-fls']);
@@ -464,6 +464,9 @@ const FIND_WRITES = new Set(['-delete', '-exec', '-execdir', '-ok', '-okdir', '-
 // Why a command is not read-only, or '' when every stage of it is.
 function writeReason(commandText, powershell) {
   if (/>|\btee\b|\bout-file\b|\bset-content\b|\badd-content\b/i.test(commandText)) return 'it writes to a file (a redirect, tee or a set or out command)';
+  // The parser does not hand back the command a wrapper runs, so a wrapper in command position is refused outright.
+  const wrapper = /(?:^|[;&|(`]|\$\()\s*(xargs|env|sudo|exec|nohup|nice|time|timeout|stdbuf|command|builtin)(?=\s|$)/.exec(commandText);
+  if (wrapper) return `${wrapper[1]} runs another program, which the reviewer may not`;
   let stages;
   try {
     stages = splitStages(commandText, '.', powershell);
@@ -483,11 +486,12 @@ function writeReason(commandText, powershell) {
       }
       const subcommand = (words[position] || '').toLowerCase();
       if (!READ_ONLY_GIT.has(subcommand)) return `git ${subcommand || '(none)'} is not read-only`;
-      if (words.some((word) => /^--output\b|^--ext-diff$/.test(word))) return 'that git option writes or runs a program';
+      if (words.some((word) => /^--output\b|^--ext-diff$|^--open-files-in-pager\b|^-O/.test(word))) return 'that git option writes or runs a program';
       continue;
     }
     if (!READ_ONLY_PROGRAMS.has(name)) return `${name} is not on the read-only list`;
     if (name === 'find' && words.some((word) => FIND_WRITES.has(word))) return 'find with an action that writes or runs a program';
+    if (name === 'sort' && words.some((word) => /^-[A-Za-z]*o|^--output\b/.test(word))) return 'sort -o writes a file';
   }
   return '';
 }

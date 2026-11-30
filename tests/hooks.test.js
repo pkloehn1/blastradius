@@ -254,12 +254,13 @@ test('the reviewer shell is read-only; other agents and the main session are not
   const reviewerCall = (commandText, toolName = 'Bash') => outcome(blastradius.gate(toolPayload(commandText, 'ro', repo,
     { tool_name: toolName, agent_id: 'agent-1', agent_type: 'blastradius:reviewer' })));
   for (const commandText of ['git diff --stat origin/main', 'git -C . log --oneline -5', 'git --no-pager show HEAD', 'cat README.md | wc -l',
-    'grep -rn "x" src', 'find . -name "*.js"', 'git merge-base HEAD origin/HEAD && git diff $(git merge-base HEAD origin/HEAD)']) {
+    'grep -rn "x" src', 'find . -name "*.js"', 'git ls-files | sort -u','git merge-base HEAD origin/HEAD && git diff $(git merge-base HEAD origin/HEAD)']) {
     assert.equal(reviewerCall(commandText), 'silent', commandText);
   }
   for (const commandText of ['git commit -am x', 'echo x > notes.txt', 'git diff --output=out.txt', 'rm -rf src', 'find . -delete',
     'git -c alias.nb="switch -c" nb x', 'cat README.md | tee copy.md', 'sed -i s/a/b/ README.md', 'git push origin HEAD',
-    "bash -c 'git commit -m x'", 'npm install', 'echo "$(git checkout -b y)"']) {
+    "bash -c 'git commit -m x'", 'npm install', 'echo "$(git checkout -b y)"', 'sort -o out.txt README.md', 'sort -uo out.txt README.md',
+    'uniq README.md out.txt', 'git grep -Ovim x', 'git grep --open-files-in-pager=vim x', 'find . -name x | xargs rm', 'env rm -rf src', 'cat x; nohup rm x']) {
     assert.equal(reviewerCall(commandText), 'deny', commandText);
   }
   assert.equal(reviewerCall('Set-Content x.txt hi', 'PowerShell'), 'deny');
