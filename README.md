@@ -28,10 +28,211 @@ claude plugin install blastradius@blastradius
 `claude plugin update blastradius@blastradius` moves it to the latest release —
 a copied directory has no such path, which is why this installs as a plugin.
 
-Deliberately a **separate skill** from
+The hooks need `node` 22 or later on `PATH`, as ECC, ponytail and lastmile do.
+They use only Node's standard library, and `git`. Without `node`, each hook
+fails and Claude Code shows a hook error; the tool call still goes ahead,
+because no blastradius hook is configured to block when it fails.
+
+Deliberately a **separate plugin** from
 [lastmile](https://github.com/pkloehn1/lastmile) so it can be disabled on
 its own. lastmile makes an agent do *more*; this one lets it do *less*, and you
-should be able to remove the second without losing the first.
+should be able to remove the second without losing the first. It carries its
+own copy of lastmile's shell parser (`hooks/lastmile-shell.js`), so it needs
+nothing from lastmile.
+
+## Commands
+
+Each action has three routes:
+- **A slash command:** type it, and blastradius carries it out before the model
+  reads anything. The model then states the outcome in one line.
+- **Ordinary words:** the model picks the action, says which one and why, and
+  sends it. You confirm the three loosening actions at Claude Code's own
+  permission prompt, which the model cannot answer.
+- **A typed phrase,** as the whole prompt: the fallback that never involves the
+  model. Its answer shows under Claude Code's "blocked by hook" label, which is
+  how Claude Code presents a hook that consumes a prompt.
+
+| Action | Slash command | Typed phrase | In ordinary words, for example | Who confirms |
+|---|---|---|---|---|
+| See the weight and the review state | `/blastradius:status` | `blastradius status` | "what does blastradius make of this?" | Nobody: it only reads |
+| Switch back on | `/blastradius:on` | `blastradius on` | "turn blastradius back on" | Nobody: it adds care; it works while blastradius is off |
+| Switch off for this session | `/blastradius:off` | `blastradius off` | "stop blastradius" | You: the slash command or the phrase, or Yes at the prompt |
+| Count this tip as reviewed without a review | `/blastradius:review-ok` | `blastradius review ok` | "skip the review, open the pull request" | You, the same ways |
+| Allow one more review round | `/blastradius:round` | `blastradius round ok` | "run the reviewer once more" | You, the same ways |
+
+`blastradius reset`, typed, also clears the session's state.
+
+How each rule is held:
+- **The model cannot run the user-only three.** Their skills set
+  `disable-model-invocation: true`, and the gate denies a Skill call for them.
+  Their work is done only by the `expand` hook, which Claude Code runs when you
+  type the command, never when the model calls the Skill tool.
+- **For ordinary words,** the model sends
+  `node "<plugin>/hooks/blastradius.js" control <action>` as the whole command,
+  with nothing chained, piped, substituted or redirected. The gate answers only
+  that exact form:
+  - it lets `status` and `on` run at once;
+  - it asks you about `off`, `review-ok` and `round`;
+  - it denies an action that does not exist, with the list of valid ones.
+
+  The `record` hook applies the action only for the call the gate answered, so
+  your No changes nothing. Any other form gets no answer from the gate, and
+  `record` tells the model nothing changed.
+- **A subagent is refused** `off`, `review-ok` and `round`, with no override.
+- **Where Claude Code cannot show you a prompt,** the gate denies the three
+  loosening actions and names the slash command. That covers
+  `bypassPermissions`, `dontAsk`, a missing mode and any mode blastradius does
+  not know.
+
+## What the hooks enforce
+
+The skill text is read once and then summarised, so the hooks act at the moment
+a rule applies, on facts git reports rather than on the model's account of
+them.
+
+### The weight of a branch
+
+The weight comes from the paths the branch changes, against its merge base with
+the default branch (`origin/HEAD`, else `origin/main`, `origin/master`, `main` or
+`master`). It includes committed, staged, unstaged and untracked files. The two
+lists live in `skills/blastradius/SKILL.md`, in the `blastradius-heavy` and
+`blastradius-light` blocks:
+
+- A path on the heavy list is heavy, with that list's reason: CI and release
+  path, pinned output, public surface or data shape, required checks or
+  repository configuration, security or privacy policy, dependencies, and
+  user-visible output.
+- A path neither list covers is heavy: "nothing shows it light". So any source
+  change is heavy.
+- Light needs every path to be shown light, as a new test file or
+  documentation. An edited or deleted test is heavy.
+
+Concurrency and time handling cannot be seen from a path. Source code is heavy
+anyway, so a review covers them.
+
+### A review before a pull or merge request on a heavy branch (`gate`, `record`)
+
+`gh pr create`, `glab mr create`, a `gh api` pull-request POST or GraphQL
+mutation, and the MCP create-pull-request tools are recognised by structure,
+not text. On a heavy branch they are denied until a review is recorded for the
+branch's current tip. A denial reads:
+
+```text
+Not created: pull request
+Repository: C:\work\shop
+Branch: feat/cart (tip 1a2b3c4)
+
+Weight: heavy (2 of 3 changed paths)
+  - .github/workflows/ci.yml: CI and release path
+  - src/cart.js: nothing shows it light
+
+Review: none recorded for tip 1a2b3c4.
+  Rounds on this branch: 0 of 2.
+
+Choices:
+  1. Review this tip, then create it again:
+     run the blastradius:reviewer agent in the foreground
+  2. Create it without a review: the user says so, or types /blastradius:review-ok
+
+For Claude:
+  Stop and tell the user the weight and the two choices in plain words.
+  Skip the review only after the user says so in their own words. Then:
+  - first write one line naming the action, for example:
+    "You asked to skip the review, so I am sending blastradius's review-ok;
+    you will be asked to confirm."
+  - then send, as the whole command:
+      node "<plugin>/hooks/blastradius.js" control review-ok
+  The user then confirms at the prompt.
+```
+
+A review is recorded when the `blastradius:reviewer` agent finishes in the
+foreground and its report carries `Necessity:` and `Sizing:` lines. It covers
+the tip at that moment, so a fix round needs a review of its own. Each finished
+reviewer run counts as a round on the branch. A third round is denied until you
+type `/blastradius:round`. Records are kept per repository and branch, so a
+review from an earlier session still counts for the same tip.
+
+When git cannot say, the creation is denied with the real cause and its fix:
+- git not found, including the case of a terminal opened before the install;
+- no default branch;
+- not a git repository;
+- a request for a repository other than this checkout's origin;
+- git's own first line of error.
+
+### The reviewer agent (`agents/reviewer.md`, `gate`, `reviewer`)
+
+A read-only reviewer with `Read`, `Grep`, `Glob` and `Bash`. Its prompt opens
+with the necessity ladder: does each part need to exist, does something already
+do it, is it the smallest complete change. Two hooks hold it to that:
+- The gate denies any reviewer shell command that writes: anything but
+  read-only git subcommands and reading tools, any redirect, `tee` or
+  `Set-Content`, and `find` with an action.
+- When its report lacks `Necessity:` or `Sizing:`, the `reviewer` hook keeps it
+  going once.
+
+### Reminders and the core (`remind`, `session`, `subagent`)
+
+The first file edit of each turn, and every delegation to an agent other than
+the reviewer, gets the branch's weight as context, with what belongs in a
+brief. The skill's `## Core` section (about 3 KB, under the hook-output cap) is
+injected at session start and into every subagent.
+
+### Beside lastmile
+
+Both plugins can answer `gh pr create`. Claude Code takes the stricter answer
+(deny, then defer, then ask, then allow), so lastmile's open-work denial and
+blastradius's review denial each stand. A tip that blastradius lets through can
+still be asked about or denied by lastmile.
+
+## Hooks and switches
+
+| Id | Event | Does |
+|---|---|---|
+| `gate` | PreToolUse | Denies a pull or merge request on a heavy branch until a review is recorded for its tip; denies a third review round without you; keeps the reviewer's shell read-only; answers the model's control form; denies the model a Skill call for `/blastradius:off`, `review-ok` and `round` |
+| `remind` | PreToolUse | Gives the branch's weight at the first edit of a turn and at every delegation |
+| `record` | PostToolUse | Records a finished review round against the branch tip, and applies a control action for the one call the gate answered |
+| `reviewer` | SubagentStop | Keeps the reviewer going once when its report lacks `Necessity:` or `Sizing:` |
+| `session` | SessionStart | Injects the core |
+| `subagent` | SubagentStart | Injects the core into each subagent |
+| `prompt` | UserPromptSubmit | Counts turns, prunes state older than 14 days, and consumes your typed phrases |
+| `expand` | UserPromptExpansion | Carries out a `/blastradius:<action>` you type, and gives the model the outcome |
+
+Set these in the environment you start Claude Code from, so the model cannot
+change them:
+
+| Variable | Effect |
+|---|---|
+| `BLASTRADIUS_GATE=remind` | Denials become context only |
+| `BLASTRADIUS_GATE=off` | Every blastradius hook exits as soon as it starts |
+| `BLASTRADIUS_DISABLE=<ids>` | A comma-separated list of hook ids to switch off, for example `remind` |
+
+Session state and review records are kept under Claude Code's plugin data
+directory, and files older than 14 days are pruned.
+
+## What is not enforced, and the known ways round
+
+- **The light line itself.** No hook can check that the model wrote "Classified
+  light: …" before a light change, or that a brief carries the weight. The
+  reminders put the weight in front of it; the sentence stays an instruction.
+- **Commands the parser cannot see:** a script file, `python -c`, a git alias,
+  or a request made with `curl`, as for lastmile.
+- **The base branch:** the weight is taken against the default branch, even
+  when `--base` names another, and against the current branch, even when
+  `--head` names another.
+- **A reviewer run in the background** is not recorded: its report is not in
+  the result.
+- **Rounds** count each finished reviewer run, including one whose report was
+  not counted.
+
+Not verified yet, by any test or live session:
+
+- How Claude Code lays out a deny reason and the permission prompt for these
+  messages.
+- The deny in `bypassPermissions` and `dontAsk` modes, in a real session.
+- A model trying a user-only command itself, in a real session.
+- The `Agent` result shape for a reviewer that ends with a hand-back. The
+  `reviewer` hook marks the report at `SubagentStop` for that case.
+- macOS.
 
 ## How it works
 
@@ -79,7 +280,8 @@ Where they conflict, the one demanding more care wins.
 
 ## Turning it off
 
-`stop blastradius` or `normal mode`.
+Type `/blastradius:off` (or `blastradius off`) for this session, or see
+[Hooks and switches](#hooks-and-switches).
 
 ## License
 

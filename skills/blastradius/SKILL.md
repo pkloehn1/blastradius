@@ -21,9 +21,11 @@ have checked.**
 
 ## Persistence
 
-ACTIVE EVERY RESPONSE while installed. Off only: "stop blastradius" / "normal
-mode". Deliberately a separate skill so it can be disabled on its own, without
-removing the rules that make an agent do *more* work.
+ACTIVE EVERY RESPONSE while installed. Deliberately a separate skill so it can
+be disabled on its own, without removing the rules that make an agent do *more*
+work. Off for a session only by the user: `/blastradius:off`, or the typed
+phrase `blastradius off`. When the user says "stop blastradius" or "normal
+mode", send the `off` control (see the Core) and let them confirm it.
 
 ## The classifier
 
@@ -104,6 +106,56 @@ A rule keyed to diff size gets both of these backwards. That is the entire
 argument for this skill, and the reason "minimal change" is defined here as
 minimal *reach*.
 
+## What the hooks check
+
+The plugin's hooks weigh a branch from the paths it changes, against its merge
+base with the default branch, including staged, unstaged and untracked files.
+They read the two lists below from this file.
+
+A path that matches the heavy list is heavy, with that list's reason. A path
+the light list does not cover is heavy too, because nothing shows it light.
+Light needs every path to be shown light:
+- a new test file;
+- or documentation.
+
+An edited or deleted test is heavy, because changing an existing test is
+neither additive nor proof that coverage holds.
+
+```blastradius-heavy
+CI and release path: .github/workflows/** .github/actions/** .gitlab-ci.yml .gitlab/** .circleci/** azure-pipelines.yml Jenkinsfile .buildkite/** release-please-config.json .release-please-manifest.json .goreleaser.* Dockerfile docker-compose.*
+pinned output: **/__snapshots__/** *.snap **/golden/** **/goldens/** *.golden *.approved.* *.verified.* **/testdata/** **/fixtures/**
+public surface or data shape: .claude-plugin/** SKILL.md agents/** hooks/hooks.json **/migrations/** *.proto *.graphql openapi.* *.schema.json **/schemas/** *.sql *.d.ts
+required checks or repository configuration: CODEOWNERS .github/CODEOWNERS .github/settings.yml .github/rulesets/** .github/dependabot.yml renovate.json .gitattributes .gitconfig .gitignore .pre-commit-config.yaml .husky/** .editorconfig eslint.config.* .eslintrc* .claude/**
+security or privacy policy: SECURITY.md PRIVACY.md LICENSE **/security/** **/auth/** *.pem
+dependencies: package.json package-lock.json yarn.lock pnpm-lock.yaml requirements*.txt pyproject.toml poetry.lock uv.lock Pipfile Pipfile.lock go.mod go.sum Cargo.toml Cargo.lock Gemfile Gemfile.lock *.csproj *.fsproj Directory.Packages.props packages.lock.json pom.xml build.gradle* composer.json composer.lock
+user-visible output: **/locales/** **/i18n/** *.resx **/templates/**
+```
+
+```blastradius-light
+new test: tests/** test/** spec/** __tests__/** *.test.* *.spec.* *_test.* *Tests/**
+documentation: docs/** *.md *.txt
+```
+
+A pattern without a `/` matches the file name at any depth; one with a `/`
+matches from the repository root. Concurrency and time handling cannot be seen
+from a path, so source code is heavy unless a review shows otherwise.
+
+## Delegation
+
+When you brief a subagent, you classify the change first, not the subagent.
+Write the weight and what it requires into the brief:
+- heavy or light;
+- for heavy, that a review is recorded before the pull request;
+- that a fix round on a heavy change is heavy too.
+
+A subagent that was not told the weight treats its change as heavy.
+
+## Fix rounds
+
+A fix round on a heavy change is itself heavy. It keeps its review, even when
+the fix is one line. The review covers the new tip, not the old one: a review
+recorded before the fix does not count for the commit after it.
+
 ## When NOT to apply this
 
 - Do not use a light classification to skip a review the user asked for.
@@ -126,6 +178,58 @@ Where they conflict, the one demanding *more* care wins. blastradius can lighten
 process; it can never lighten `lastmile`'s gate or overrule `ponytail`'s scope
 discipline.
 
-"stop blastradius" / "normal mode": revert.
+"stop blastradius" / "normal mode": send the `off` control, which the user
+confirms.
 
 Reach, not size.
+
+## Core
+
+BLASTRADIUS ACTIVE. Process is sized to what a change can reach, not to its
+diff. This core is injected at session start and into every subagent; `SKILL.md`
+holds the reasons.
+
+Heavy is the default. A change is heavy when it touches any of these:
+- CI or the release path;
+- pinned output;
+- a public surface or data shape;
+- required checks or repository configuration;
+- security or privacy policy;
+- dependencies;
+- user-visible output;
+- concurrency or time handling.
+
+Light needs all four of these: additive or behaviour-equivalent, covered by
+tests that already pass, no new dependency, nothing on the heavy list. State a
+light claim in one line, for example: "Classified light: additive, no golden
+touched, no CI, covered by existing tests, no new dependency." If you cannot
+write that line, it is heavy.
+
+A hook weighs the branch from its changed paths. A pull or merge request on a
+heavy branch is denied until a review is recorded for the branch's current tip.
+Run the `blastradius:reviewer` agent in the foreground. Its report must carry
+`Necessity:` and `Sizing:` lines. A third review round on one branch needs the
+user.
+
+When you brief a subagent, write the weight and what it requires into the
+brief. A fix round on a heavy change is heavy, and keeps its review.
+
+Weight changes discretionary ceremony only. It never lowers the project's
+gates, running the artifact, or any rule the user set.
+
+When the user asks, in any words, to see blastradius's state, switch it on or
+off, skip the review for this tip, or allow another review round: pick one
+action. Say in one line which action you picked and why, then send it as the
+whole command, alone, with nothing chained to it:
+
+`node "${CLAUDE_PLUGIN_ROOT}/hooks/blastradius.js" control <action>`
+
+- `status` and `on` run at once.
+- `off`, `review-ok` (count this tip as reviewed without a review) and `round`
+  (one more review round) wait for the user to confirm at Claude Code's prompt.
+
+Before every one of those three, write one line naming the action, the reason
+and the prompt to come. For example: "You asked to skip the review, so I am
+sending blastradius's review-ok; you will be asked to confirm." No hook can
+check that line, so it is yours to write every time. Never send one the user
+did not ask for. The user can also type `/blastradius:<action>`.
