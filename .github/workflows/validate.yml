@@ -1,9 +1,11 @@
 ---
-# Structural validation of the plugin + skill on every PR/push. Dependency-light
-# (jq + bash only) so it always runs; mirrors what `claude plugin validate
-# --strict` and `skills-ref validate` check (manifest validity, skill/agent
-# frontmatter, skill name == directory name). Run those two tools locally for
-# the authoritative check.
+# Structural validation of the plugin + skill on every PR/push, plus the hooks'
+# lint and tests. The structure steps need only jq and bash; the hook job needs
+# Node 22 (set up below) and ESLint, pinned in package-lock.json as the only
+# development dependency. The hooks themselves use only Node's standard library.
+# Mirrors what `claude plugin validate --strict` and `skills-ref validate` check
+# (manifest validity, skill/agent frontmatter, skill name == directory name).
+# Run those two tools locally for the authoritative check.
 name: validate
 
 "on":
@@ -61,4 +63,42 @@ jobs:
           done
           [ "${fail}" -eq 0 ] && echo "OK: agents valid"
           exit "${fail}"
+
+  # Windows as well as Linux: drive-letter paths, the state file's rename
+  # retry, pwsh and Windows PowerShell with a backslashed plugin root, and
+  # real git.exe only exist there, and the owner works on Windows.
+  hooks:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    env:
+      # The launcher test fails rather than skips when a shell it needs is missing.
+      BLASTRADIUS_REQUIRE_SHELLS: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # The tests run hook payloads in the documented shapes against scratch git
+      # repositories, start the hooks.json command line from sh and pwsh (and
+      # Windows PowerShell on Windows), check the copied lastmile region's hash,
+      # and check that the wiring, hooks.metadata.json and the README agree.
+      - name: Lint and test the hooks
+        run: |
+          set -Eeuo pipefail
+          node --version
+          npm ci --no-audit --no-fund
+          npm run lint
+          npm test
 ...
