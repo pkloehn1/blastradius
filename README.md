@@ -177,9 +177,9 @@ do it, is it the smallest complete change. Two hooks hold it to that:
 
 The first file edit of each turn, and every delegation to an agent other than
 the reviewer, gets the branch's weight as context, with what belongs in a
-brief. The skill's `## Core` section (about 3.7 KB, under the hook-output cap)
+brief. The skill's `## Core` section (about 4.3 KB, under the hook-output cap)
 is injected at session start and into every subagent: the heavy list, what
-heavy requires, the light claim line, the rider rule, the gate and the
+heavy requires, the light claim line, the five rider tests, the gate and the
 controls.
 
 ### Beside lastmile
@@ -256,6 +256,9 @@ user-visible output, or concurrency and ordering. Three more make it heavy:
 existing passing tests, no new dependency, and nothing on the heavy list. For
 configuration, a check the project already runs against the rendered result
 (lint, template render, check or dry-run mode) can stand in for the tests.
+That lowers discretionary ceremony only: the hooks' light list holds only new
+tests and documentation, so they still weigh a configuration path heavy and the
+review gate still applies.
 
 **Anything not clearly light is heavy.** There is no middle. Over-ceremonying a
 small change costs minutes; the reverse costs a defect in the trunk.
@@ -277,7 +280,7 @@ The three newer heavy entries each carry a hold that no classification lifts:
 
 | Heavy because | Before the deploy |
 |---|---|
-| An access or security control switched on for the first time | List who and what it can lock out (clients, networks, automation, your own way in), check each path, and wait for your go-ahead |
+| Any control switched on for the first time (TLS options, a narrowed allow-list, traffic moved to another path, an access or security control) | List who and what it can lock out or break (clients, networks, automation, your own way in), check each path, and wait for your go-ahead |
 | A restart or reload of a shared single point of failure | State the outage window and the recovery path, and wait for your go-ahead |
 | An open sibling branch | Name every open branch on the same files or deploy unit and the merge order; after each merge, re-run the other siblings' tests on the merged base before calling them ready |
 
@@ -288,8 +291,10 @@ change found while doing other work may ride on an open branch, as its own
 commit, only when five tests hold: found doing this work, same deploy unit, no
 riskier than its host, reverts alone, finished and verified with the host's
 checks. A rider takes its host's process and never lightens it. Several light
-changes in one deploy unit may share one branch, one review and one pipeline,
-each with its own classification line.
+changes in one deploy unit may share one branch, one review and one pipeline
+only when each passes the five tests with the branch's first change as its host,
+each with its own classification line. A change you asked for separately gets
+its own branch.
 
 The five tests are the same words, character for character, as
 [lastmile](https://github.com/pkloehn1/lastmile)'s ride-along test; see

@@ -57,6 +57,11 @@ no "but only slightly":
 - No new dependency
 - Touches nothing on the heavy list
 
+The configuration check lowers discretionary ceremony only. The hooks' light
+list holds only new tests and documentation, so they still weigh a
+configuration path heavy, and the review gate before the pull or merge request
+still applies.
+
 ### Anything not clearly light is heavy
 
 There is no middle. An unclassifiable change is heavy, because the cost of
@@ -68,10 +73,12 @@ a defect in the trunk.
 Most of what heavy buys is discretionary process (below). Three entries on the
 heavy list also carry a hold that no classification lifts:
 
-- **A control switched on for the first time.** For an access or security
-  control, before the deploy, list who and what it can lock out: clients,
-  networks, automation, and the operator's own way in. Check each path against
-  the new control, then hold for the operator's go-ahead before deploying.
+- **A control switched on for the first time**, of any kind: TLS options, a
+  narrowed allow-list, traffic moved to another path, an access or security
+  control. Before the deploy, list who and what it can lock out or break:
+  clients, networks, automation, and the operator's own way in. Check each path
+  against the new control, then hold for the operator's go-ahead before
+  deploying.
 - **A restart or reload of a shared single point of failure.** State the outage
   window and the recovery path if it does not come back, then hold for the
   operator's go-ahead before deploying.
@@ -137,8 +144,10 @@ A change that fails any of the five is its own change, on its own branch.
 <!-- shared:ride-along:end -->
 
 A rider takes its host's process; it never lightens it. Several light changes in
-one deploy unit may share one branch, one review and one pipeline, each with its
-own classification line.
+one deploy unit may share one branch, one review and one pipeline only when each
+passes the five tests above with the branch's first change as its host; each
+keeps its own classification line. A change the user asked for separately gets
+its own branch.
 
 ## Why size is the wrong measure
 
@@ -259,10 +268,11 @@ Heavy is the default. A change is heavy when it touches any of these:
 
 Anything not clearly light is heavy.
 
-Heavy requires: for a new access or security control, list who and what it can
-lock out (the operator's own way in included), check each path, and hold for
-the operator before deploying; for a single-point-of-failure restart, state the
-outage window and recovery path and hold for the operator. For siblings, name
+Heavy requires: for any control switched on for the first time, list who and
+what it can lock out or break (the operator's own way in included), check each
+path, and hold for the operator before deploying; for a single-point-of-failure
+restart, state the outage window and recovery path and hold for the operator.
+For siblings, name
 every open branch on the same files or deploy unit, state the merge order, and
 re-run the other siblings' tests on each merged base before calling them ready.
 
@@ -272,11 +282,21 @@ already runs against the rendered result: lint, template render, check or
 dry-run mode), no new dependency, nothing on the heavy list. State a light
 claim in one line, for example: "Classified light: additive, no golden touched,
 no CI, covered by existing tests, no new dependency." If you cannot write that
-line, it is heavy.
+line, it is heavy. The configuration check lowers discretionary ceremony only:
+the hook still weighs configuration paths heavy, so its review gate applies.
 
-Riders: a change found while doing other work rides on an open branch only when
-all five tests in `SKILL.md`'s "Riders and batches" hold; it takes its host's
-process and never lightens it.
+Riders: a change found while doing other work rides on an open branch, as its
+own typed commit, only when all five hold:
+1. Found doing this work, not asked for as a piece of work of its own.
+2. Same deploy unit: ships by the same deploy, restart or release.
+3. No riskier than its host; switches nothing on for the first time.
+4. Reverts alone, leaving trunk coherent and the host's change intact.
+5. Finished and verified with the host's checks.
+
+Otherwise it is its own change, on its own branch. A rider takes its host's
+process and never lightens it. Light changes share one branch only when each
+passes the five with the branch's first change as host; a change the user asked
+for separately gets its own branch.
 
 A hook weighs the branch from its changed paths. It cannot see the last three
 heavy entries; you weigh those. A pull or merge request on a heavy branch is
