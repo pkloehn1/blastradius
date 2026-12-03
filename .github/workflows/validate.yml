@@ -1,8 +1,9 @@
 ---
 # Structural validation of the plugin + skill on every PR/push, plus the hooks'
-# lint and tests. The structure steps need only jq and bash; the hook job needs
-# Node 22 (set up below) and ESLint, pinned in package-lock.json as the only
-# development dependency. The hooks themselves use only Node's standard library.
+# lint and tests. The structure steps need only jq, bash, awk, diff and curl;
+# they also guard skill text that must not drop silently and the ride-along text
+# shared with lastmile. The hook job needs Node 22 (set up below) and ESLint,
+# pinned in package-lock.json as the only development dependency. The hooks themselves use only Node's standard library.
 # Mirrors what `claude plugin validate --strict` and `skills-ref validate` check
 # (manifest validity, skill/agent frontmatter, skill name == directory name).
 # Run those two tools locally for the authoritative check.
@@ -63,6 +64,53 @@ jobs:
           done
           [ "${fail}" -eq 0 ] && echo "OK: agents valid"
           exit "${fail}"
+
+      - name: Heavy entries and "What heavy requires" are present
+        run: |
+          set -Eeuo pipefail
+          skill=skills/blastradius/SKILL.md
+          fail=0
+          for text in \
+            "- Switching on, for the first time, a control that exists but never applied:" \
+            "- A change whose deploy restarts or reloads a shared single point of failure:" \
+            "- A change with an open sibling branch it depends on or shares files with" \
+            "## What heavy requires"; do
+            if grep -qF -e "${text}" "${skill}"; then
+              echo "OK: ${text}"
+            else
+              echo "::error file=${skill}::missing: ${text}"; fail=1
+            fi
+          done
+          exit "${fail}"
+
+      # The ride-along text is shared, word for word, with lastmile. Fails on a
+      # difference between two present blocks; until lastmile's main carries
+      # the markers, says so in a notice and passes.
+      - name: Ride-along text matches lastmile's main
+        env:
+          OTHER_URL: https://raw.githubusercontent.com/pkloehn1/lastmile/main/skills/lastmile/SKILL.md
+        run: |
+          set -Eeuo pipefail
+          start='<!-- shared:ride-along:start -->'
+          end='<!-- shared:ride-along:end -->'
+          here=skills/blastradius/SKILL.md
+          has_block() { awk -v s="${start}" -v e="${end}" 'index($0,s){a=1} index($0,e){b=1} END{exit !(a&&b)}' "$1"; }
+          block() { awk -v s="${start}" -v e="${end}" 'index($0,e){f=0} f; index($0,s){f=1}' "$1"; }
+          if ! has_block "${here}"; then
+            echo "::error file=${here}::ride-along markers missing"; exit 1
+          fi
+          other="$(mktemp)"
+          curl -fsSL --retry 3 -o "${other}" "${OTHER_URL}"
+          if ! has_block "${other}"; then
+            echo "::notice::lastmile's main has no ride-along block yet; nothing to compare (${OTHER_URL})"
+            exit 0
+          fi
+          if diff <(block "${here}") <(block "${other}"); then
+            echo "OK: ride-along text matches lastmile's main"
+          else
+            echo "::error file=${here}::ride-along text differs from lastmile's main (diff above: < here, > lastmile)"
+            exit 1
+          fi
 
   # Windows as well as Linux: drive-letter paths, the state file's rename
   # retry, pwsh and Windows PowerShell with a backslashed plugin root, and
