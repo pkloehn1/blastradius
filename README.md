@@ -329,10 +329,15 @@ can never lighten lastmile's gate.
 
 The five ride-along tests sit between `<!-- shared:ride-along:start -->` and
 `<!-- shared:ride-along:end -->` in `SKILL.md`, and lastmile carries the same
-block. A CI step fetches lastmile's `skills/lastmile/SKILL.md` from its `main`
-branch and compares the text between the markers byte for byte; a difference
-fails the check. Until lastmile's `main` carries the markers, the step prints a
-notice that there is nothing to compare yet and passes.
+block. A CI step fetches lastmile's `skills/lastmile/SKILL.md` from the
+lastmile branch with the same name as the branch under test, or from `main`
+when lastmile has no such branch, and compares the text between the markers
+byte for byte. A change to the shared text lands by giving both repositories'
+branches the same name. A difference, a malformed block on either side (not
+exactly one start marker before one end marker) or a failed fetch fails the
+check; when lastmile's copy has no markers, the step prints a notice and
+passes. The workflow also runs weekly, so a change merged in lastmile alone
+shows up here.
 
 Another CI step fails if any of the three newer heavy entries or the "What heavy
 requires" heading is removed from `SKILL.md`.

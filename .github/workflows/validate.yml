@@ -1,5 +1,5 @@
 ---
-# Structural validation of the plugin + skill on every PR/push, plus the hooks'
+# Structural validation of the plugin + skill on every PR/push and weekly, plus the hooks'
 # lint and tests. The structure steps need only jq, bash, awk, diff and curl;
 # they also guard skill text that must not drop silently and the ride-along text
 # shared with lastmile. The hook job needs Node 22 (set up below) and ESLint,
@@ -14,6 +14,9 @@ name: validate
     branches: [main]
   pull_request:
     branches: [main]
+  # Weekly, so drift is seen after lastmile merges a change to the shared text.
+  schedule:
+    - cron: "0 6 * * 1"
   workflow_dispatch: {}
 
 permissions: {}
@@ -83,32 +86,58 @@ jobs:
           done
           exit "${fail}"
 
-      # The ride-along text is shared, word for word, with lastmile. Fails on a
-      # difference between two present blocks; until lastmile's main carries
-      # the markers, says so in a notice and passes.
-      - name: Ride-along text matches lastmile's main
+      # The ride-along text is shared, word for word, with lastmile. A
+      # shared-block edit lands by giving both repositories' branches the same
+      # name: the step compares with lastmile's branch of this branch's name
+      # when it exists there, else with lastmile's main. Fails on a difference,
+      # a malformed block on either side, or a failed fetch; a missing block on
+      # lastmile's side is a notice.
+      - name: Ride-along text matches lastmile
         env:
-          OTHER_URL: https://raw.githubusercontent.com/pkloehn1/lastmile/main/skills/lastmile/SKILL.md
+          SIBLING_RAW: https://raw.githubusercontent.com/pkloehn1/lastmile
+          SIBLING_FILE: skills/lastmile/SKILL.md
         run: |
           set -Eeuo pipefail
           start='<!-- shared:ride-along:start -->'
           end='<!-- shared:ride-along:end -->'
           here=skills/blastradius/SKILL.md
-          has_block() { awk -v s="${start}" -v e="${end}" 'index($0,s){a=1} index($0,e){b=1} END{exit !(a&&b)}' "$1"; }
+          branch="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+          # 0: one start marker, then one end marker; 1: no marker; 2: malformed.
+          has_block() {
+            awk -v s="${start}" -v e="${end}" '
+              index($0,s){ns++; if(!sl) sl=NR}
+              index($0,e){ne++; if(!el) el=NR}
+              END{if(!ns && !ne) exit 1; if(ns==1 && ne==1 && sl<el) exit 0; exit 2}' "$1"
+          }
           block() { awk -v s="${start}" -v e="${end}" 'index($0,e){f=0} f; index($0,s){f=1}' "$1"; }
-          if ! has_block "${here}"; then
-            echo "::error file=${here}::ride-along markers missing"; exit 1
+          rc=0; has_block "${here}" || rc=$?
+          if [ "${rc}" -ne 0 ]; then
+            echo "::error file=${here}::ride-along block missing or malformed: need one start marker before one end marker"
+            exit 1
           fi
           other="$(mktemp)"
-          curl -fsSL --retry 3 -o "${other}" "${OTHER_URL}"
-          if ! has_block "${other}"; then
-            echo "::notice::lastmile's main has no ride-along block yet; nothing to compare (${OTHER_URL})"
+          url="${SIBLING_RAW}/${branch}/${SIBLING_FILE}"
+          rc=0; status="$(curl -fsSL --retry 3 -o "${other}" -w '%{http_code}' "${url}")" || rc=$?
+          if [ "${rc}" -ne 0 ]; then
+            if [ "${status}" != 404 ] || [ "${branch}" = main ]; then
+              echo "::error::fetching ${url} failed (curl exit ${rc}, HTTP ${status})"
+              exit 1
+            fi
+            url="${SIBLING_RAW}/main/${SIBLING_FILE}"
+            curl -fsSL --retry 3 -o "${other}" "${url}"
+          fi
+          rc=0; has_block "${other}" || rc=$?
+          if [ "${rc}" -eq 1 ]; then
+            echo "::notice::lastmile has no ride-along block at ${url}; nothing to compare"
             exit 0
+          elif [ "${rc}" -ne 0 ]; then
+            echo "::error::lastmile's ride-along block at ${url} is malformed: need one start marker before one end marker"
+            exit 1
           fi
           if diff <(block "${here}") <(block "${other}"); then
-            echo "OK: ride-along text matches lastmile's main"
+            echo "OK: ride-along text matches ${url}"
           else
-            echo "::error file=${here}::ride-along text differs from lastmile's main (diff above: < here, > lastmile)"
+            echo "::error file=${here}::ride-along text differs from ${url} (diff above: < here, > lastmile)"
             exit 1
           fi
 
