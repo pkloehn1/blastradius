@@ -250,25 +250,47 @@ Heavy is the default. A change is heavy when it touches any of these:
 - security or privacy policy;
 - dependencies;
 - user-visible output;
-- concurrency or time handling.
+- concurrency or time handling;
+- switching on for the first time a control that never applied (TLS options,
+  a narrowed allow-list, traffic moved to another path);
+- a deploy that restarts or reloads a shared single point of failure (a
+  single-replica ingress, DNS, authentication, the VPN);
+- an open sibling branch it depends on or shares files with.
+
+Anything not clearly light is heavy.
+
+Heavy requires: for a new access or security control, list who and what it can
+lock out (the operator's own way in included), check each path, and hold for
+the operator before deploying; for a single-point-of-failure restart, state the
+outage window and recovery path and hold for the operator. For siblings, name
+every open branch on the same files or deploy unit, state the merge order, and
+re-run the other siblings' tests on each merged base before calling them ready.
 
 Light needs all four of these: additive or behaviour-equivalent, covered by
-tests that already pass, no new dependency, nothing on the heavy list. State a
-light claim in one line, for example: "Classified light: additive, no golden
-touched, no CI, covered by existing tests, no new dependency." If you cannot
-write that line, it is heavy.
+tests that already pass (or, for configuration, verified by a check the project
+already runs against the rendered result: lint, template render, check or
+dry-run mode), no new dependency, nothing on the heavy list. State a light
+claim in one line, for example: "Classified light: additive, no golden touched,
+no CI, covered by existing tests, no new dependency." If you cannot write that
+line, it is heavy.
 
-A hook weighs the branch from its changed paths. A pull or merge request on a
-heavy branch is denied until a review is recorded for the branch's current tip.
-Run the `blastradius:reviewer` agent in the foreground. Its report must carry
+Riders: a change found while doing other work rides on an open branch only when
+all five tests in `SKILL.md`'s "Riders and batches" hold; it takes its host's
+process and never lightens it.
+
+A hook weighs the branch from its changed paths. It cannot see the last three
+heavy entries; you weigh those. A pull or merge request on a heavy branch is
+denied until a review is recorded for the branch's current tip. Run the
+`blastradius:reviewer` agent in the foreground. Its report must carry
 `Necessity:` and `Sizing:` lines. A third review round on one branch needs the
 user.
 
 When you brief a subagent, write the weight and what it requires into the
 brief. A fix round on a heavy change is heavy, and keeps its review.
 
-Weight changes discretionary ceremony only. It never lowers the project's
-gates, running the artifact, or any rule the user set.
+Weight changes discretionary ceremony only; light never means less
+verification. It never lowers the project's gates, running the artifact before
+claiming it works, or any rule the user set.
 
 When the user asks, in any words, to see blastradius's state, switch it on or
 off, skip the review for this tip, or allow another review round: pick one
