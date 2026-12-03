@@ -325,6 +325,11 @@ verification and reach checks, never in the count of branches, reviews or
 pipelines: fewer branches with the same checks is not less care. blastradius
 can never lighten lastmile's gate.
 
+After lastmile changes its shell-parsing region, copy it again into
+`hooks/lastmile-shell.js` and update `COPIED_SHA256` and `COPIED_FROM`; the
+local test compares the copy with a lastmile checkout beside this one, or at
+`LASTMILE_SOURCE`, and CI has no such checkout.
+
 ## Shared wording with lastmile
 
 The five ride-along tests sit between `<!-- shared:ride-along:start -->` and
