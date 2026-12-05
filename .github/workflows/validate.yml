@@ -1,9 +1,12 @@
 ---
-# Structural validation of the plugin + skill on every PR/push. Dependency-light
-# (jq + bash only) so it always runs; mirrors what `claude plugin validate
-# --strict` and `skills-ref validate` check (manifest validity, skill/agent
-# frontmatter, skill name == directory name). Run those two tools locally for
-# the authoritative check.
+# Structural validation of the plugin + skill on every PR/push and weekly, plus the hooks'
+# lint and tests. The structure steps need only jq, bash, awk, diff and curl;
+# they also guard skill text that must not drop silently and the ride-along text
+# shared with lastmile. The hook job needs Node 22 (set up below) and ESLint,
+# pinned in package-lock.json as the only development dependency. The hooks themselves use only Node's standard library.
+# Mirrors what `claude plugin validate --strict` and `skills-ref validate` check
+# (manifest validity, skill/agent frontmatter, skill name == directory name).
+# Run those two tools locally for the authoritative check.
 name: validate
 
 "on":
@@ -11,6 +14,9 @@ name: validate
     branches: [main]
   pull_request:
     branches: [main]
+  # Weekly, so drift is seen after lastmile merges a change to the shared text.
+  schedule:
+    - cron: "0 6 * * 1"
   workflow_dispatch: {}
 
 permissions: {}
@@ -61,4 +67,115 @@ jobs:
           done
           [ "${fail}" -eq 0 ] && echo "OK: agents valid"
           exit "${fail}"
+
+      - name: Heavy entries and "What heavy requires" are present
+        run: |
+          set -Eeuo pipefail
+          skill=skills/blastradius/SKILL.md
+          fail=0
+          for text in \
+            "- Switching on, for the first time, a control that exists but never applied:" \
+            "- A change whose deploy restarts or reloads a shared single point of failure:" \
+            "- A change with an open sibling branch it depends on or shares files with" \
+            "## What heavy requires"; do
+            if grep -qF -e "${text}" "${skill}"; then
+              echo "OK: ${text}"
+            else
+              echo "::error file=${skill}::missing: ${text}"; fail=1
+            fi
+          done
+          exit "${fail}"
+
+      # The ride-along text is shared, word for word, with lastmile. A
+      # shared-block edit lands by giving both repositories' branches the same
+      # name: the step compares with lastmile's branch of this branch's name
+      # when it exists there, else with lastmile's main. Fails on a difference,
+      # a malformed block on either side, or a failed fetch; a missing block on
+      # lastmile's side is a notice.
+      - name: Ride-along text matches lastmile
+        env:
+          SIBLING_RAW: https://raw.githubusercontent.com/pkloehn1/lastmile
+          SIBLING_FILE: skills/lastmile/SKILL.md
+        run: |
+          set -Eeuo pipefail
+          start='<!-- shared:ride-along:start -->'
+          end='<!-- shared:ride-along:end -->'
+          here=skills/blastradius/SKILL.md
+          branch="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+          # 0: one start marker, then one end marker; 1: no marker; 2: malformed.
+          has_block() {
+            awk -v s="${start}" -v e="${end}" '
+              index($0,s){ns++; if(!sl) sl=NR}
+              index($0,e){ne++; if(!el) el=NR}
+              END{if(!ns && !ne) exit 1; if(ns==1 && ne==1 && sl<el) exit 0; exit 2}' "$1"
+          }
+          block() { awk -v s="${start}" -v e="${end}" 'index($0,e){f=0} f; index($0,s){f=1}' "$1"; }
+          rc=0; has_block "${here}" || rc=$?
+          if [ "${rc}" -ne 0 ]; then
+            echo "::error file=${here}::ride-along block missing or malformed: need one start marker before one end marker"
+            exit 1
+          fi
+          other="$(mktemp)"
+          url="${SIBLING_RAW}/${branch}/${SIBLING_FILE}"
+          rc=0; status="$(curl -fsSL --retry 3 -o "${other}" -w '%{http_code}' "${url}")" || rc=$?
+          if [ "${rc}" -ne 0 ]; then
+            if [ "${status}" != 404 ] || [ "${branch}" = main ]; then
+              echo "::error::fetching ${url} failed (curl exit ${rc}, HTTP ${status})"
+              exit 1
+            fi
+            url="${SIBLING_RAW}/main/${SIBLING_FILE}"
+            curl -fsSL --retry 3 -o "${other}" "${url}"
+          fi
+          rc=0; has_block "${other}" || rc=$?
+          if [ "${rc}" -eq 1 ]; then
+            echo "::notice::lastmile has no ride-along block at ${url}; nothing to compare"
+            exit 0
+          elif [ "${rc}" -ne 0 ]; then
+            echo "::error::lastmile's ride-along block at ${url} is malformed: need one start marker before one end marker"
+            exit 1
+          fi
+          if diff <(block "${here}") <(block "${other}"); then
+            echo "OK: ride-along text matches ${url}"
+          else
+            echo "::error file=${here}::ride-along text differs from ${url} (diff above: < here, > lastmile)"
+            exit 1
+          fi
+
+  # Windows as well as Linux: drive-letter paths, the state file's rename
+  # retry, pwsh and Windows PowerShell with a backslashed plugin root, and
+  # real git.exe only exist there, and the owner works on Windows.
+  hooks:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    env:
+      # The launcher test fails rather than skips when a shell it needs is missing.
+      BLASTRADIUS_REQUIRE_SHELLS: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # The tests run hook payloads in the documented shapes against scratch git
+      # repositories, start the hooks.json command line from sh and pwsh (and
+      # Windows PowerShell on Windows), check the copied lastmile region's hash,
+      # and check that the wiring, hooks.metadata.json and the README agree.
+      - name: Lint and test the hooks
+        run: |
+          set -Eeuo pipefail
+          node --version
+          npm ci --no-audit --no-fund
+          npm run lint
+          npm test
 ...

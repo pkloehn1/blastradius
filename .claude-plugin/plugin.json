@@ -1,6 +1,6 @@
 {
   "name": "blastradius",
-  "description": "Sizes the process a change earns to what the change can reach, not how many lines it touches. Heavy is the default; light must be earned against an enumerated checklist and stated out loud. Weight modulates discretionary ceremony only, never verification or any rule the operator set.",
+  "description": "Sizes the process a change earns to what the change can reach, not how many lines it touches. Heavy is the default; light must be earned against an enumerated checklist and stated out loud. Weight modulates discretionary ceremony only, never verification or any rule the operator set. A first-time control, a restart of a shared single point of failure, or an open sibling branch is heavy, with named checks before the deploy; a small rider takes its host branch's process. Node hooks weigh a branch from the paths it changes, deny a pull or merge request on a heavy branch until a read-only reviewer has reported on its tip, hold a third review round for the user, and put the classifier's core in every session and subagent.",
   "version": "0.1.0",
   "author": {
     "name": "Pete Kloehn"

@@ -8,7 +8,7 @@
     {
       "name": "blastradius",
       "source": "./",
-      "description": "Reach, not size. A classifier that makes a change heavy on contact with CI, releases, goldens, public surfaces, required checks, policy, dependencies, user-visible output or concurrency, and makes light a claim the agent must enumerate and state. Composes with lastmile (whether you finish) and ponytail (how much you build).",
+      "description": "Reach, not size. A classifier that makes a change heavy on contact with CI, releases, goldens, public surfaces, required checks, policy, dependencies, user-visible output, concurrency, a first-time control, a restart of a shared single point of failure or an open sibling branch, and makes light a claim the agent must enumerate and state. Node hooks hold a pull or merge request on a heavy branch until a reviewer has reported on its tip. Composes with lastmile (whether you finish) and ponytail (how much you build).",
       "category": "development",
       "tags": [
         "agent-skills",

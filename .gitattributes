@@ -1,0 +1,3 @@
+# Every text file is checked out with LF line ends, whatever core.autocrlf says, so Linux and
+# Windows test the same bytes. The hooks read CRLF as well, for copies made some other way.
+* text=auto eol=lf
