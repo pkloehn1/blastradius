@@ -170,6 +170,12 @@ test('the path lists come from SKILL.md, and a pattern without a slash matches a
   assert.ok(!blastradius.globPattern('.github/workflows/**').test('docs/.github/workflows/ci.yml'), 'a slash anchors at the root');
   assert.ok(blastradius.globPattern('**/migrations/**').test('db/migrations/001.sql'));
   assert.ok(!blastradius.globPattern('*.md').test('docs/guide.mdx'));
+  // A Windows checkout or copy can carry CRLF line ends, whatever .gitattributes asks of a clone.
+  const skillFile = pathTools.join(PLUGIN_ROOT, 'skills', 'blastradius', 'SKILL.md');
+  const crlfSkill = pathTools.join(scratch, 'SKILL-crlf.md');
+  fileSystem.writeFileSync(crlfSkill, fileSystem.readFileSync(skillFile, 'utf8').replace(/\r?\n/g, '\r\n'));
+  assert.deepEqual(blastradius.pathLists(crlfSkill), lists, 'a SKILL.md with CRLF line ends gives the same lists');
+  assert.equal(blastradius.skillCore(crlfSkill), blastradius.skillCore(), 'and the same core');
 });
 
 // ------------------------------------------------------------------ the pull request gate

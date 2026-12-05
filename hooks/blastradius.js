@@ -188,7 +188,7 @@ function gitFailure(result, what) {
 
 // The heavy and light lists, read from fenced blocks in SKILL.md: one "reason: pattern pattern ..." per line.
 function pathLists(skillFile = SKILL_FILE) {
-  const skillText = fileSystem.readFileSync(skillFile, 'utf8');
+  const skillText = fileSystem.readFileSync(skillFile, 'utf8').replace(/\r\n/g, '\n');
   const block = (name) => {
     const found = new RegExp('^```' + name + '\\n([\\s\\S]*?)^```', 'm').exec(skillText);
     if (!found) throw new Error(`SKILL.md has no ${name} block`);
@@ -681,7 +681,7 @@ function reviewer(hookPayload) {
 function skillCore(skillFile = SKILL_FILE) {
   let skillText = '';
   try {
-    skillText = fileSystem.readFileSync(skillFile, 'utf8');
+    skillText = fileSystem.readFileSync(skillFile, 'utf8').replace(/\r\n/g, '\n');
   } catch (error) {
     return '';
   }
