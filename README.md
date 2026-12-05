@@ -108,7 +108,10 @@ lists live in `skills/blastradius/SKILL.md`, in the `blastradius-heavy` and
   documentation. An edited or deleted test is heavy.
 
 Concurrency and time handling cannot be seen from a path. Source code is heavy
-anyway, so a review covers them.
+anyway, so a review covers them. Nor can the three heavy entries in
+[What heavy requires](#what-heavy-requires): a first-time control, a restart of
+a shared single point of failure, and an open sibling branch. The model weighs
+those from the skill text alone.
 
 ### A review before a pull or merge request on a heavy branch (`gate`, `record`)
 
@@ -174,8 +177,10 @@ do it, is it the smallest complete change. Two hooks hold it to that:
 
 The first file edit of each turn, and every delegation to an agent other than
 the reviewer, gets the branch's weight as context, with what belongs in a
-brief. The skill's `## Core` section (about 3 KB, under the hook-output cap) is
-injected at session start and into every subagent.
+brief. The skill's `## Core` section (about 4.3 KB, under the hook-output cap)
+is injected at session start and into every subagent: the heavy list, what
+heavy requires, the light claim line, the five rider tests, the gate and the
+controls.
 
 ### Beside lastmile
 
@@ -239,10 +244,21 @@ Not verified yet, by any test or live session:
 **Heavy is the default.** A change is automatically heavy if it touches CI or
 release, anything a golden file pins, a public surface or data model, required
 checks or repo configuration, security or data-collection policy, dependencies,
-user-visible output, or concurrency and ordering.
+user-visible output, or concurrency and ordering. Three more make it heavy:
+
+- switching on, for the first time, a control that exists but never applied
+  (TLS options, a narrowed allow-list, traffic moved to another path);
+- a deploy that restarts or reloads a shared single point of failure (a
+  single-replica ingress, DNS, authentication, the VPN);
+- an open sibling branch the change depends on or shares files with.
 
 **Light must be earned** — additive or behaviour-equivalent, fully covered by
-existing passing tests, no new dependency, and nothing on the heavy list.
+existing passing tests, no new dependency, and nothing on the heavy list. For
+configuration, a check the project already runs against the rendered result
+(lint, template render, check or dry-run mode) can stand in for the tests.
+That lowers discretionary ceremony only: the hooks' light list holds only new
+tests and documentation, so they still weigh a configuration path heavy and the
+review gate still applies.
 
 **Anything not clearly light is heavy.** There is no middle. Over-ceremonying a
 small change costs minutes; the reverse costs a defect in the trunk.
@@ -252,9 +268,37 @@ small change costs minutes; the reverse costs a defect in the trunk.
 > Classified light: additive, no golden touched, no CI, covered by existing
 > tests, no new dependency.
 
-If the agent cannot write that line, it is heavy. The sentence *is* the check —
-it forces the criteria to be enumerated rather than felt, and leaves you
-something to disagree with at a glance instead of auditing a diff.
+For configuration, the line names the check that ran against the rendered
+result instead of the tests. If the agent cannot write that line, it is heavy.
+The sentence *is* the check — it forces the criteria to be enumerated rather
+than felt, and leaves you something to disagree with at a glance instead of
+auditing a diff.
+
+## What heavy requires
+
+The three newer heavy entries each carry a hold that no classification lifts:
+
+| Heavy because | Before the deploy |
+|---|---|
+| Any control switched on for the first time (TLS options, a narrowed allow-list, traffic moved to another path, an access or security control) | List who and what it can lock out or break (clients, networks, automation, your own way in), check each path, and wait for your go-ahead |
+| A restart or reload of a shared single point of failure | State the outage window and the recovery path, and wait for your go-ahead |
+| An open sibling branch | Name every open branch on the same files or deploy unit and the merge order; after each merge, re-run the other siblings' tests on the merged base before calling them ready |
+
+## Riders and batches
+
+A change is classified on its own, but process is spent per deploy unit. A small
+change found while doing other work may ride on an open branch, as its own
+commit, only when five tests hold: found doing this work, same deploy unit, no
+riskier than its host, reverts alone, finished and verified with the host's
+checks. A rider takes its host's process and never lightens it. Several light
+changes in one deploy unit may share one branch, one review and one pipeline
+only when each passes the five tests with the branch's first change as its host,
+each with its own classification line. A change you asked for separately gets
+its own branch.
+
+The five tests are the same words, character for character, as
+[lastmile](https://github.com/pkloehn1/lastmile)'s ride-along test; see
+[Shared wording with lastmile](#shared-wording-with-lastmile).
 
 ## The safety property
 
@@ -276,7 +320,32 @@ A weight class is not an argument against an instruction.
 > **lastmile** governs whether you finish and verify it.
 > **blastradius** governs how much process the change earns.
 
-Where they conflict, the one demanding more care wins.
+Where they conflict, the one demanding more care wins. Care is measured in
+verification and reach checks, never in the count of branches, reviews or
+pipelines: fewer branches with the same checks is not less care. blastradius
+can never lighten lastmile's gate.
+
+After lastmile changes its shell-parsing region, copy it again into
+`hooks/lastmile-shell.js` and update `COPIED_SHA256` and `COPIED_FROM`; the
+local test compares the copy with a lastmile checkout beside this one, or at
+`LASTMILE_SOURCE`, and CI has no such checkout.
+
+## Shared wording with lastmile
+
+The five ride-along tests sit between `<!-- shared:ride-along:start -->` and
+`<!-- shared:ride-along:end -->` in `SKILL.md`, and lastmile carries the same
+block. A CI step fetches lastmile's `skills/lastmile/SKILL.md` from the
+lastmile branch with the same name as the branch under test, or from `main`
+when lastmile has no such branch, and compares the text between the markers
+byte for byte. A change to the shared text lands by giving both repositories'
+branches the same name. A difference, a malformed block on either side (not
+exactly one start marker before one end marker) or a failed fetch fails the
+check; when lastmile's copy has no markers, the step prints a notice and
+passes. The workflow also runs weekly, so a change merged in lastmile alone
+shows up here.
+
+Another CI step fails if any of the three newer heavy entries or the "What heavy
+requires" heading is removed from `SKILL.md`.
 
 ## Turning it off
 

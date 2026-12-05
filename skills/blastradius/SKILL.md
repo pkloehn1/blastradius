@@ -42,13 +42,25 @@ no "but only slightly":
 - Dependencies — adding, removing, or version-bumping
 - Anything user-visible: output text, exit codes, CLI surface, UI
 - Concurrency, ordering, or time handling
+- Switching on, for the first time, a control that exists but never applied:
+  TLS options, an allow-list narrowed, traffic moved to another path
+- A change whose deploy restarts or reloads a shared single point of failure:
+  a single-replica ingress, DNS, authentication, the VPN
+- A change with an open sibling branch it depends on or shares files with
 
 ### Light — every one of these must hold
 
 - Additive, or behaviour-equivalent
-- Fully covered by tests that already exist and already pass
+- Fully covered by tests that already exist and already pass, or, for
+  configuration, verified by a check the project already runs against the
+  rendered result (lint, template render, check or dry-run mode)
 - No new dependency
 - Touches nothing on the heavy list
+
+The configuration check lowers discretionary ceremony only. The hooks' light
+list holds only new tests and documentation, so they still weigh a
+configuration path heavy, and the review gate before the pull or merge request
+still applies.
 
 ### Anything not clearly light is heavy
 
@@ -56,12 +68,37 @@ There is no middle. An unclassifiable change is heavy, because the cost of
 over-ceremonying a small change is a few minutes and the cost of the reverse is
 a defect in the trunk.
 
+## What heavy requires
+
+Most of what heavy buys is discretionary process (below). Three entries on the
+heavy list also carry a hold that no classification lifts:
+
+- **A control switched on for the first time**, of any kind: TLS options, a
+  narrowed allow-list, traffic moved to another path, an access or security
+  control. Before the deploy, list who and what it can lock out or break:
+  clients, networks, automation, and the operator's own way in. Check each path
+  against the new control, then hold for the operator's go-ahead before
+  deploying.
+- **A restart or reload of a shared single point of failure.** State the outage
+  window and the recovery path if it does not come back, then hold for the
+  operator's go-ahead before deploying.
+- **An open sibling branch.** Name every open branch that touches the same files
+  or the same deploy unit, and state the order they merge in. After each merge,
+  re-run the other siblings' tests on the merged base before calling any of
+  them ready.
+
 ## Stating the claim
 
 A light classification is never silent. State it in one line, with the checklist:
 
 > Classified light: additive, no golden touched, no CI, covered by existing
 > tests, no new dependency.
+
+For configuration, the line names the check that ran against the rendered
+result instead of the tests:
+
+> Classified light: behaviour-equivalent, no golden touched, no CI, template
+> render and lint pass against the rendered result, no new dependency.
 
 **If you cannot write that line, it is heavy.** The sentence is the check — it
 forces the criteria to be enumerated rather than felt, and it leaves the user
@@ -88,6 +125,29 @@ the diff. Blast radius is about what it can reach.
   instruction.**
 
 Light means *less discretionary ceremony*. It never means less verification.
+
+## Riders and batches
+
+A change is classified on its own, but process is spent per deploy unit: the
+service, stack, role or package that one deploy, restart or release ships.
+
+<!-- shared:ride-along:start -->
+A small change found while doing other work rides on an open branch, as its own typed commit, when all five hold:
+
+1. **Found doing this work.** It came out of reading the files, running the artifact or reviewing the branch, and was not asked for as a piece of work of its own.
+2. **Same deploy unit.** It ships by the same deploy, restart or release as the open branch: the same service, stack, role or package. A file the open branch already changes counts only within that unit.
+3. **No riskier than its host.** It cannot fail in a way the host cannot, and it switches nothing on for the first time: no control taking effect, no access removed, no default changing for users.
+4. **Reverts alone.** Reverting that one commit leaves trunk coherent and the host's change intact.
+5. **Finished and verified** with the host's checks.
+
+A change that fails any of the five is its own change, on its own branch.
+<!-- shared:ride-along:end -->
+
+A rider takes its host's process; it never lightens it. Several light changes in
+one deploy unit may share one branch, one review and one pipeline only when each
+passes the five tests above with the branch's first change as its host; each
+keeps its own classification line. A change the user asked for separately gets
+its own branch.
 
 ## Why size is the wrong measure
 
@@ -174,9 +234,11 @@ Composes with **lastmile** and **ponytail**:
 > **lastmile** governs whether you finish and verify it.
 > **blastradius** governs how much process the change earns.
 
-Where they conflict, the one demanding *more* care wins. blastradius can lighten
-process; it can never lighten `lastmile`'s gate or overrule `ponytail`'s scope
-discipline.
+Where they conflict, the one demanding *more* care wins. Care is measured in
+verification and reach checks, never in the count of branches, reviews or
+pipelines: fewer branches with the same checks is not less care. blastradius can
+lighten process; it can never lighten `lastmile`'s gate or overrule `ponytail`'s
+scope discipline.
 
 "stop blastradius" / "normal mode": send the `off` control, which the user
 confirms.
@@ -197,25 +259,58 @@ Heavy is the default. A change is heavy when it touches any of these:
 - security or privacy policy;
 - dependencies;
 - user-visible output;
-- concurrency or time handling.
+- concurrency or time handling;
+- switching on for the first time a control that never applied (TLS options,
+  a narrowed allow-list, traffic moved to another path);
+- a deploy that restarts or reloads a shared single point of failure (a
+  single-replica ingress, DNS, authentication, the VPN);
+- an open sibling branch it depends on or shares files with.
+
+Anything not clearly light is heavy.
+
+Heavy requires: for any control switched on for the first time, list who and
+what it can lock out or break (the operator's own way in included), check each
+path, and hold for the operator before deploying; for a single-point-of-failure
+restart, state the outage window and recovery path and hold for the operator.
+For siblings, name
+every open branch on the same files or deploy unit, state the merge order, and
+re-run the other siblings' tests on each merged base before calling them ready.
 
 Light needs all four of these: additive or behaviour-equivalent, covered by
-tests that already pass, no new dependency, nothing on the heavy list. State a
-light claim in one line, for example: "Classified light: additive, no golden
-touched, no CI, covered by existing tests, no new dependency." If you cannot
-write that line, it is heavy.
+tests that already pass (or, for configuration, verified by a check the project
+already runs against the rendered result: lint, template render, check or
+dry-run mode), no new dependency, nothing on the heavy list. State a light
+claim in one line, for example: "Classified light: additive, no golden touched,
+no CI, covered by existing tests, no new dependency." If you cannot write that
+line, it is heavy. The configuration check lowers discretionary ceremony only:
+the hook still weighs configuration paths heavy, so its review gate applies.
 
-A hook weighs the branch from its changed paths. A pull or merge request on a
-heavy branch is denied until a review is recorded for the branch's current tip.
-Run the `blastradius:reviewer` agent in the foreground. Its report must carry
+Riders: a change found while doing other work rides on an open branch, as its
+own typed commit, only when all five hold:
+1. Found doing this work, not asked for as a piece of work of its own.
+2. Same deploy unit: ships by the same deploy, restart or release.
+3. No riskier than its host; switches nothing on for the first time.
+4. Reverts alone, leaving trunk coherent and the host's change intact.
+5. Finished and verified with the host's checks.
+
+Otherwise it is its own change, on its own branch. A rider takes its host's
+process and never lightens it. Light changes share one branch only when each
+passes the five with the branch's first change as host; a change the user asked
+for separately gets its own branch.
+
+A hook weighs the branch from its changed paths. It cannot see the last three
+heavy entries; you weigh those. A pull or merge request on a heavy branch is
+denied until a review is recorded for the branch's current tip. Run the
+`blastradius:reviewer` agent in the foreground. Its report must carry
 `Necessity:` and `Sizing:` lines. A third review round on one branch needs the
 user.
 
 When you brief a subagent, write the weight and what it requires into the
 brief. A fix round on a heavy change is heavy, and keeps its review.
 
-Weight changes discretionary ceremony only. It never lowers the project's
-gates, running the artifact, or any rule the user set.
+Weight changes discretionary ceremony only; light never means less
+verification. It never lowers the project's gates, running the artifact before
+claiming it works, or any rule the user set.
 
 When the user asks, in any words, to see blastradius's state, switch it on or
 off, skip the review for this tip, or allow another review round: pick one
