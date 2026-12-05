@@ -4,6 +4,22 @@ All notable changes to this plugin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org).
 
+## [0.2.0](https://github.com/pkloehn1/blastradius/compare/v0.1.0...v0.2.0) (2026-12-05)
+
+
+### Features
+
+* **hooks:** weigh a branch from its paths, and hold heavy ones to a review ([c4d3eb8](https://github.com/pkloehn1/blastradius/commit/c4d3eb8ae9653dfdfb755a5214c9cebf7e0d846c)), closes [#9](https://github.com/pkloehn1/blastradius/issues/9)
+* **skill:** carry heavy holds, config light and riders into the core ([f0060f5](https://github.com/pkloehn1/blastradius/commit/f0060f5df43f9be35eb90a4f42cc35dfdf8b296e))
+* **skill:** hold first-time controls, shared restarts and siblings ([ee00c83](https://github.com/pkloehn1/blastradius/commit/ee00c8313b96517ee99c65f3bc34fa22afbd70cf))
+
+
+### Bug Fixes
+
+* **hooks:** close the reviewer's write paths through sort, uniq, git grep and wrappers ([d70db5a](https://github.com/pkloehn1/blastradius/commit/d70db5a4c44d84b21e4abec429276ac11f16f066)), closes [#9](https://github.com/pkloehn1/blastradius/issues/9)
+* **hooks:** read SKILL.md with CRLF line ends, and check out LF everywhere ([b6b993f](https://github.com/pkloehn1/blastradius/commit/b6b993f0adc1cc3f4d6370eb42adcedb5f17e144))
+* **skill:** hold every first-time control and carry the five tests in the core ([d5c74b3](https://github.com/pkloehn1/blastradius/commit/d5c74b3f1f50da6f67e8ff01f8cc61844a5c1ca1))
+
 ## [0.1.0] - 2026-10-10
 
 ### Added
