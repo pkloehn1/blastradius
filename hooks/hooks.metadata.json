@@ -1,0 +1,12 @@
+{
+  "entries": [
+    { "id": "gate", "events": ["PreToolUse"], "description": "Denies a pull or merge request on a heavy branch until a review is recorded for its tip; denies a third review round without the user; keeps the reviewer's shell read-only; answers the model's control form; refuses the model the user-only slash commands" },
+    { "id": "remind", "events": ["PreToolUse"], "description": "Gives the branch's weight at the first file edit of a turn and at every delegation" },
+    { "id": "record", "events": ["PostToolUse"], "description": "Records a finished review round against the branch tip, and applies a control action the gate answered" },
+    { "id": "reviewer", "events": ["SubagentStop"], "description": "Keeps the reviewer going once when its report lacks Necessity: or Sizing:" },
+    { "id": "session", "events": ["SessionStart"], "description": "Injects the skill's core" },
+    { "id": "subagent", "events": ["SubagentStart"], "description": "Injects the skill's core into each subagent" },
+    { "id": "prompt", "events": ["UserPromptSubmit"], "description": "Counts turns, prunes old state, and consumes the typed blastradius phrases" },
+    { "id": "expand", "events": ["UserPromptExpansion"], "description": "Carries out /blastradius:status, on, off, review-ok and round when the user types them" }
+  ]
+}
