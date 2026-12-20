@@ -190,7 +190,8 @@ A review is recorded when the `blastradius:reviewer` agent finishes in the
 foreground and its report carries `Necessity:` and `Sizing:` lines. Its brief
 must name the branch on one line, `Target: <checkout> <branch>`, as the denial
 prints it. The review counts for that branch, at the tip it had when the
-reviewer started, and for no other. A launch with no such line, two, or one
+reviewer started, and for no other; a launch the gate did not see is not
+counted, and the reviewer runs again. A launch with no such line, two, or one
 naming no existing checkout and branch is refused with the session's numbered
 list: a hook cannot offer a choice at an agent launch. A fix round needs a
 review of its own. Each finished reviewer run counts as a round on the branch;
@@ -203,6 +204,8 @@ When git cannot say, the creation is denied with the real cause and its fix:
 - no default branch;
 - not a git repository;
 - a branch the checkout does not have;
+- a branch whose copy on `origin` has commits the checkout's branch lacks
+  (when the checkout is ahead, the commits on `origin` are weighed too);
 - git's own first line of error.
 
 ### The reviewer agent (`agents/reviewer.md`, `gate`, `reviewer`)
@@ -278,6 +281,10 @@ directory, and files older than 14 days are pruned.
 - **The list** keeps the last nine branches weighed. Records written before
   branches were keyed by repository are not read: they grant nothing and age
   out after 14 days.
+- **`reset`** clears the session's list and its numbering, so a number from
+  before a reset can name another branch after it.
+- **The `Target:` line** is what the hook credits: it cannot tell that the
+  brief's prose asked for another branch, so the line and the prose must agree.
 - **Copied wording:** a GraphQL refusal says "lastmile cannot read", since the
   text comes from the copied code.
 - **A reviewer run in the background** is not recorded: its report is not in

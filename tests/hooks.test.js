@@ -72,6 +72,13 @@ function finishedReview(payload, text = REPORT, agentId = 'agent-1') {
   return ranPayload(payload, { status: 'completed', agentId, content: [{ type: 'text', text }], totalTokens: 10 });
 }
 
+// A reviewer launched through the gate, as Claude Code runs it, then finished; the record hook's answer.
+function runReview(sessionId, cwd, text = REPORT, agentId = 'agent-1', brief = undefined) {
+  const launch = agentPayload(sessionId, cwd, 'blastradius:reviewer', {}, brief);
+  blastradius.gate(launch);
+  return blastradius.record(finishedReview(launch, text, agentId));
+}
+
 function outcome(response) {
   if (!response) return 'silent';
   const specific = response.hookSpecificOutput || {};
@@ -209,7 +216,7 @@ test('a pull request on a heavy branch is denied until a review is recorded for 
   }
   assert.equal(outcome(blastradius.gate(toolPayload('', 'flow', repo, { tool_name: 'mcp__github__create_pull_request', tool_input: { title: 'x' } }))), 'deny');
   assert.equal(outcome(blastradius.gate(toolPayload('echo "gh pr create"', 'flow', repo))), 'silent', 'a mention creates nothing');
-  blastradius.record(finishedReview(agentPayload('flow', repo)));
+  runReview('flow', repo);
   assert.equal(outcome(createRequest('flow', repo)), 'silent', 'a review recorded for this tip lets it through');
   commit(repo, { 'src/app.js': 'module.exports = 3;\n' }, 'fix round');
   const again = reasonOf(createRequest('flow', repo));
@@ -224,7 +231,7 @@ test('a pull request on a heavy branch is denied until a review is recorded for 
 test('a review counts only with Necessity: and Sizing:, in the foreground; the reviewer is kept going once without them', () => {
   const repo = makeRepo('review-fields');
   commit(repo, { 'src/app.js': 'module.exports = 2;\n' });
-  const bare = blastradius.record(finishedReview(agentPayload('fields', repo), 'Looks fine to me.'));
+  const bare = runReview('fields', repo, 'Looks fine to me.');
   assert.match(contextOf(bare), /did not count this review: its report has no Necessity: and Sizing: lines\. Round 1 of 2 is used\./);
   assert.equal(outcome(createRequest('fields', repo)), 'deny');
   const background = blastradius.record(ranPayload(agentPayload('fields', repo), { status: 'async_launched', agentId: 'bg', outputFile: 'x' }));
@@ -238,7 +245,7 @@ test('a review counts only with Necessity: and Sizing:, in the foreground; the r
   assert.equal(blastradius.reviewer({ ...stopPayload, agent_type: 'Explore' }), null, 'other agents are not checked');
   assert.equal(blastradius.reviewer({ ...stopPayload, last_assistant_message: REPORT }), null);
   // The final report reached the hook at SubagentStop even when the Agent result holds only a hand-back note.
-  blastradius.record(finishedReview(agentPayload('fields', repo), 'Handed back to the caller.', 'agent-9'));
+  runReview('fields', repo, 'Handed back to the caller.', 'agent-9');
   assert.equal(outcome(createRequest('fields', repo)), 'silent');
 });
 
@@ -246,8 +253,9 @@ test('a third review round on one branch needs the user; other agents are never 
   const repo = makeRepo('rounds');
   commit(repo, { 'src/app.js': 'module.exports = 2;\n' });
   for (let round = 0; round < 2; round += 1) {
-    assert.equal(outcome(blastradius.gate(agentPayload('rounds', repo))), 'silent', `round ${round + 1} runs`);
-    blastradius.record(finishedReview(agentPayload('rounds', repo), 'no fields'));
+    const launch = agentPayload('rounds', repo);
+    assert.equal(outcome(blastradius.gate(launch)), 'silent', `round ${round + 1} runs`);
+    blastradius.record(finishedReview(launch, 'no fields'));
   }
   const third = blastradius.gate(agentPayload('rounds', repo));
   assert.equal(outcome(third), 'deny');
@@ -440,7 +448,7 @@ test('every denial, approval and review in the decision log carries its target',
   createRequest('logged', repo);
   blastradius.expand(expandPayload('review-ok', 'logged', repo));
   createRequest('logged', repo);
-  blastradius.record(finishedReview(agentPayload('logged', repo)));
+  runReview('logged', repo);
   blastradius.gate(toolPayload('gh pr create -R a/b --repo c/d', 'logged', repo));
   const entries = logOf('logged');
   for (const decision of ['deny-unreviewed', 'user-review-ok', 'pass-reviewed', 'review-recorded']) {
@@ -451,6 +459,98 @@ test('every denial, approval and review in the decision log carries its target',
     assert.equal(entry.directory, realPath(repo), decision);
   }
   assert.equal(entries.find((each) => each.decision === 'deny-ambiguous').target, '', 'a target never identified is logged as none');
+});
+
+test('the commits are always weighed: a heavy commit restored in the working tree stays heavy', () => {
+  const repo = makeRepo('restored');
+  commit(repo, { 'src/app.js': 'module.exports = 2;\n' });
+  writeFiles(repo, { 'src/app.js': 'module.exports = 1;\n' }); // the working tree matches main again, uncommitted
+  assert.equal(outcome(createRequest('restored', repo)), 'deny', 'a request publishes the commits');
+  assert.deepEqual(blastradius.weigh(repo).heavy, [{ path: 'src/app.js', reason: 'nothing shows it light' }]);
+});
+
+test('origin\'s copy of the branch: commits the checkout lacks are refused; commits it holds are weighed', () => {
+  const repo = makeRepo('origin-copy', 'docs/light');
+  commit(repo, { 'docs/a.md': 'a\n' });
+  gitIn(repo, 'switch', '-q', '-c', 'feat/heavy', 'main');
+  commit(repo, { 'src/app.js': 'module.exports = 2;\n' });
+  gitIn(repo, 'push', '-q', 'origin', 'feat/heavy:docs/light');
+  gitIn(repo, 'fetch', '-q', 'origin');
+  const pushedOver = reasonOf(blastradius.gate(toolPayload('gh pr create --head docs/light -t x', 'origin-copy', repo)));
+  assert.match(pushedOver, /origin\/docs\/light has commits the checkout's docs\/light does not/);
+  gitIn(repo, 'push', '-q', 'origin', 'feat/heavy'); // origin holds the heavy commit
+  gitIn(repo, 'revert', '--no-edit', 'HEAD');
+  commit(repo, { 'docs/b.md': 'b\n' }); // locally light again, ahead of origin
+  assert.equal(outcome(blastradius.gate(toolPayload('gh pr create -t x', 'origin-copy', repo))), 'deny', 'origin\'s heavy commit is weighed');
+});
+
+test('a review whose launch the gate did not see is not counted, moved or not', () => {
+  const repo = makeRepo('unseen');
+  commit(repo, { 'src/app.js': 'module.exports = 2;\n' });
+  const unseen = blastradius.record(finishedReview(agentPayload('unseen', repo)));
+  assert.match(contextOf(unseen), /did not count this review: the gate did not see it start, so the tip it read is unknown\. Run the reviewer again\./);
+  assert.equal(outcome(createRequest('unseen', repo)), 'deny');
+  const launch = agentPayload('unseen-moved', repo);
+  commit(repo, { 'src/app.js': 'module.exports = 3;\n' });
+  assert.match(contextOf(blastradius.record(finishedReview(launch))), /the gate did not see it start/);
+  assert.equal(outcome(createRequest('unseen-moved', repo)), 'deny');
+});
+
+test('numbers are never reused: ten branches keep 2 to 10, 1 is gone, an updated entry keeps its number', () => {
+  const repo = makeRepo('ten', 'b1');
+  for (let index = 2; index <= 10; index += 1) gitIn(repo, 'branch', `b${index}`, 'main');
+  const request = (branch) => blastradius.gate(toolPayload(`gh pr create --head ${branch} -t x`, 'ten', repo));
+  for (let index = 1; index <= 10; index += 1) request(`b${index}`);
+  const listed = blastradius.loadSession('ten').weighed;
+  assert.deepEqual(listed.map((entry) => [entry.number, entry.branch]), Array.from({ length: 9 }, (unused, index) => [index + 2, `b${index + 2}`]));
+  const typed = (promptText) => blastradius.prompt({ session_id: 'ten', prompt: promptText, cwd: repo, hook_event_name: 'UserPromptSubmit' }).reason;
+  assert.match(typed('blastradius review ok 1'), /Nothing accepted: there is no number 1;/);
+  commit(repo, { 'docs/x.md': 'x\n' }); // b1 is checked out; b5 is updated in place below
+  gitIn(repo, 'branch', '-f', 'b5', 'HEAD');
+  request('b5');
+  const updated = blastradius.loadSession('ten').weighed.find((entry) => entry.branch === 'b5');
+  assert.equal(updated.number, 5);
+  assert.equal(updated.tip, gitIn(repo, 'rev-parse', 'HEAD').trim());
+  request('b1');
+  assert.equal(blastradius.loadSession('ten').weighed.find((entry) => entry.branch === 'b1').number, 11, 'a dropped branch comes back with a new number');
+  assert.equal('reviewed' in updated, false, 'the list stores no review state; status reads it live');
+});
+
+test('state of an unexpected type grants nothing: a string of tips, a count that is not an integer', () => {
+  const repo = makeRepo('typed-state');
+  commit(repo, { 'src/app.js': 'module.exports = 2;\n' });
+  const tip = gitIn(repo, 'rev-parse', 'HEAD').trim();
+  const file = blastradius.branchFile({ forge: 'local', host: '', repo: realPath(repo), branch: 'feat/work' });
+  fileSystem.mkdirSync(pathTools.dirname(file), { recursive: true });
+  fileSystem.writeFileSync(file, JSON.stringify({ reviewed_tips: `x${tip}x`, user_ok_tips: `y${tip}y`, rounds: '1', extra_rounds: 'lots' }));
+  const denial = reasonOf(createRequest('typed-state', repo));
+  assert.match(denial, /Review: none recorded for tip/);
+  assert.match(denial, /Rounds on this branch: 0 of 2\./);
+  blastradius.updateSession('typed-state', (latest) => { latest.weighed_count = 'many'; });
+  const other = makeRepo('typed-state-other');
+  commit(other, { 'src/app.js': 'module.exports = 2;\n' });
+  assert.match(reasonOf(createRequest('typed-state', other)), /types \/blastradius:review-ok 2\n/);
+});
+
+test('a branch key cannot be shared: a # in a path and in a branch name', () => {
+  const first = { forge: 'local', host: '', repo: 'C:\\work\\a#b', branch: 'c' };
+  const second = { forge: 'local', host: '', repo: 'C:\\work\\a', branch: 'b#c' };
+  assert.notEqual(blastradius.branchKey(first), blastradius.branchKey(second));
+  assert.notEqual(blastradius.branchFile(first), blastradius.branchFile(second));
+});
+
+test('an empty agent id never marks a report as reviewed', () => {
+  const repo = makeRepo('empty-id');
+  commit(repo, { 'src/app.js': 'module.exports = 2;\n' });
+  blastradius.reviewer({ session_id: 'empty-id', cwd: repo, hook_event_name: 'SubagentStop', stop_hook_active: false, agent_id: '',
+    agent_type: 'blastradius:reviewer', last_assistant_message: REPORT });
+  assert.deepEqual(blastradius.loadSession('empty-id').reviewed_agents || [], []);
+  blastradius.updateSession('empty-id', (latest) => { latest.reviewed_agents = ['']; }); // as an earlier version stored it
+  const launch = agentPayload('empty-id', repo);
+  blastradius.gate(launch);
+  const note = blastradius.record(ranPayload(launch, { status: 'completed', content: [{ type: 'text', text: 'Looks fine.' }] }));
+  assert.match(contextOf(note), /has no Necessity: and Sizing: lines/);
+  assert.equal(outcome(createRequest('empty-id', repo)), 'deny');
 });
 
 // ------------------------------------------------------------------ failures name the real cause
@@ -685,7 +785,7 @@ test('state lives under the plugin data directory; files older than 14 days are 
   commit(repo, { 'src/app.js': 'module.exports = 2;\n' });
   blastradius.prompt({ session_id: 'state-one', prompt: 'go', cwd: repo });
   assert.ok(fileSystem.existsSync(pathTools.join(process.env.CLAUDE_PLUGIN_DATA, 'sessions', 'state-one.json')));
-  blastradius.record(finishedReview(agentPayload('state-one', repo)));
+  runReview('state-one', repo);
   assert.equal(outcome(createRequest('state-two', repo)), 'silent', 'a review from another session still counts for the tip');
   const old = pathTools.join(process.env.CLAUDE_PLUGIN_DATA, 'branches', 'old.json');
   const recent = pathTools.join(process.env.CLAUDE_PLUGIN_DATA, 'sessions', 'recent.json');

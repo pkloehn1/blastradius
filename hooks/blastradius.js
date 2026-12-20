@@ -18,7 +18,7 @@
 const fileSystem = require('node:fs');
 const pathTools = require('node:path');
 const { splitStages, programName, recognise, ParseFailure, creationTarget, checkoutOf, repoRoot, gitBashDirectory, repositoryKey,
-  targetLines, targetFields, refusedTargets, numberedTargets } = require('./lastmile-shell.js');
+  targetLines, targetFields, refusedTargets, numberedTargets, REFUSED_CAP } = require('./lastmile-shell.js');
 
 const PLUGIN_ROOT = pathTools.join(__dirname, '..');
 const SKILL_FILE = pathTools.join(PLUGIN_ROOT, 'skills', 'blastradius', 'SKILL.md');
@@ -60,11 +60,16 @@ function sessionFile(sessionId) {
   return pathTools.join(stateDir(), 'sessions', `${String(sessionId || 'none').replace(/[^A-Za-z0-9_-]/g, '_')}.json`);
 }
 
-// One branch of one repository, as `<repository key>#<branch>`. The copied withRefusal keys by repository alone,
-// and blastradius approves one branch, so this key is built here.
+// One branch of one repository. The copied withRefusal keys by repository alone, and blastradius approves one
+// branch, so this key is built here; as JSON, since a local checkout's path and a branch name can both hold any
+// separator a plain join would use.
 function branchKey(target) {
-  return `${repositoryKey(target)}#${target.branch}`;
+  return JSON.stringify([repositoryKey(target), target.branch]);
 }
+
+// A stored list or count as the hook wrote it, else empty: a string of tips would match a tip as a substring.
+const listOf = (value) => (Array.isArray(value) ? value : []);
+const countOf = (value) => (Number.isInteger(value) && value >= 0 ? value : 0);
 
 // A record written under any other key is never read here, so it grants nothing and ages out.
 function branchFile(target) {
@@ -232,9 +237,28 @@ function defaultRef(repo) {
     'Fix: run `git remote set-head origin --auto`, or create a main branch.'] };
 }
 
+// `git diff --name-status -z` output as changes; a rename or copy carries its old path.
+function nameStatus(output) {
+  const changes = [];
+  const fields = output.split('\0').filter(Boolean);
+  for (let position = 0; position < fields.length;) {
+    const status = fields[position][0];
+    if (status === 'R' || status === 'C') {
+      changes.push({ status, oldPath: fields[position + 1], path: fields[position + 2] });
+      position += 3;
+    } else {
+      changes.push({ status, path: fields[position + 1] });
+      position += 2;
+    }
+  }
+  return changes;
+}
+
 // Every path a branch of the checkout changes (`branch`, else the current one), against its merge base with the
-// default branch: committed, and for the checked-out branch also staged, unstaged and untracked. Returns the weight,
-// or the failure lines when git cannot say. `detached` marks a HEAD on no branch, which no request can come from.
+// default branch. A request publishes commits, so the commits always count; for the checked-out branch, the staged,
+// unstaged and untracked changes count as well, never in their place. When origin's copy of the branch is behind
+// it, the commits that copy holds count too, since the forge may read it. Returns the weight, or the failure lines
+// when git cannot say. `detached` marks a HEAD on no branch, which no request can come from.
 function weigh(repo, branch = '') {
   const tipResult = git(repo, ['rev-parse', '-q', '--verify', branch ? `refs/heads/${branch}` : 'HEAD']);
   if (tipResult.missing || tipResult.timedOut) return { failure: gitFailure(tipResult, 'reading the branch tip') };
@@ -250,30 +274,30 @@ function weigh(repo, branch = '') {
   if (base.failure) return base;
   const mergeBase = git(repo, ['merge-base', tip, base.ref]);
   if (mergeBase.status !== 0) return { failure: gitFailure(mergeBase, `finding where ${name} left ${base.ref}`) };
-  const changed = git(repo, ['diff', '--name-status', '-M', '-z', mergeBase.output.trim(), ...(checkedOut ? [] : [tip]), '--']);
-  if (changed.status !== 0) return { failure: gitFailure(changed, 'listing the changed paths') };
+  const origin = git(repo, ['rev-parse', '-q', '--verify', `refs/remotes/origin/${name}`]).output.trim();
+  if (origin && origin !== tip && git(repo, ['merge-base', '--is-ancestor', origin, tip]).status !== 0) {
+    return { failure: [`origin/${name} has commits the checkout's ${name} does not,`, 'and the forge may read that copy.',
+      'Fix: bring the two together (pull, or push the local branch), then try again.'] };
+  }
+  const reads = [[mergeBase.output.trim(), tip], ...(origin && origin !== tip ? [[mergeBase.output.trim(), origin]] : []),
+    ...(checkedOut ? [[mergeBase.output.trim()]] : [])];
+  const changes = [];
+  for (const range of reads) {
+    const changed = git(repo, ['diff', '--name-status', '-M', '-z', ...range, '--']);
+    if (changed.status !== 0) return { failure: gitFailure(changed, 'listing the changed paths') };
+    changes.push(...nameStatus(changed.output));
+  }
   const untracked = checkedOut ? git(repo, ['ls-files', '--others', '--exclude-standard', '-z']) : { status: 0, output: '' };
   if (untracked.status !== 0) return { failure: gitFailure(untracked, 'listing untracked files') };
-  const changes = [];
-  const fields = changed.output.split('\0').filter(Boolean);
-  for (let position = 0; position < fields.length;) {
-    const status = fields[position][0];
-    if (status === 'R' || status === 'C') {
-      changes.push({ status, oldPath: fields[position + 1], path: fields[position + 2] });
-      position += 3;
-    } else {
-      changes.push({ status, path: fields[position + 1] });
-      position += 2;
-    }
-  }
   for (const filePath of untracked.output.split('\0').filter(Boolean)) changes.push({ status: '?', path: filePath });
   const lists = pathLists();
   const heavy = [];
   for (const change of changes) {
     const reason = pathReason(lists, change);
-    if (reason) heavy.push({ path: change.path, reason });
+    if (reason && !heavy.some((entry) => entry.path === change.path)) heavy.push({ path: change.path, reason });
   }
-  return { repo, branch: name, detached: !branch && !current, tip, base: base.ref, changes, heavy, isHeavy: heavy.length > 0 };
+  const paths = [...new Set(changes.map((change) => change.path))];
+  return { repo, branch: name, detached: !branch && !current, tip, base: base.ref, changes: paths, heavy, isHeavy: heavy.length > 0 };
 }
 
 // Why one changed path is heavy, or '' when it is shown light.
@@ -317,33 +341,31 @@ function weightSection(weight) {
 // `target` is a repository's identity with a branch and its tip, as creationTarget gives it.
 function reviewedAtTip(target) {
   const state = loadFile(branchFile(target));
-  return (state.reviewed_tips || []).includes(target.tip) || (state.user_ok_tips || []).includes(target.tip);
+  return listOf(state.reviewed_tips).includes(target.tip) || listOf(state.user_ok_tips).includes(target.tip);
 }
 
 function reviewSection(target) {
   const state = loadFile(branchFile(target));
-  const tips = state.reviewed_tips || [];
-  if ((state.user_ok_tips || []).includes(target.tip)) return `Review: the user accepted tip ${shortTip(target)} without one.`;
+  const tips = listOf(state.reviewed_tips);
+  if (listOf(state.user_ok_tips).includes(target.tip)) return `Review: the user accepted tip ${shortTip(target)} without one.`;
   if (tips.includes(target.tip)) return `Review: recorded for tip ${shortTip(target)}.`;
   const earlier = tips.length ? `\n  The last review covered ${tips[tips.length - 1].slice(0, 7)}; the branch has moved since.` : '';
-  return `Review: none recorded for tip ${shortTip(target)}.${earlier}\n  Rounds on this branch: ${state.rounds || 0} of ${roundsAllowed(state)}.`;
+  return `Review: none recorded for tip ${shortTip(target)}.${earlier}\n  Rounds on this branch: ${countOf(state.rounds)} of ${roundsAllowed(state)}.`;
 }
 
-const LISTED_BRANCHES = 9;
-
-// Note a branch this session weighed, in lastmile's refused-list shape plus its weight and whether a review is
-// recorded for its tip: an entry already listed is updated where it stands and keeps its number; a new one gets a
-// number the session has never given. Returns the entry's number.
+// Note a branch this session weighed, in lastmile's refused-list shape plus its weight: an entry already listed is
+// updated where it stands and keeps its number; a new one gets a number the session has never given. Returns the
+// entry's number.
 function noteBranch(sessionId, target, weight) {
   const key = branchKey(target);
   const state = updateSession(sessionId, (latest) => {
     const entries = refusedTargets(latest.weighed);
     const older = entries.find((entry) => entry.key === key);
-    const next = Math.max(latest.weighed_count || 0, ...entries.map((entry) => entry.number)) + 1;
+    const next = Math.max(countOf(latest.weighed_count), ...entries.map((entry) => entry.number)) + 1;
     const entry = { key, number: older ? older.number : next, forge: target.forge, host: target.host, repo: target.repo,
       branch: target.branch, tip: target.tip, directory: target.directory, clock: clockTime(),
-      weight: weight.failure ? '' : weight.isHeavy ? 'heavy' : 'light', reviewed: reviewedAtTip(target) };
-    latest.weighed = older ? entries.map((each) => (each === older ? entry : each)) : [...entries, entry].slice(-LISTED_BRANCHES);
+      weight: weight.failure ? '' : weight.isHeavy ? 'heavy' : 'light' };
+    latest.weighed = older ? entries.map((each) => (each === older ? entry : each)) : [...entries, entry].slice(-REFUSED_CAP);
     if (!older) latest.weighed_count = next;
   });
   return (refusedTargets(state.weighed).find((entry) => entry.key === key) || {}).number;
@@ -360,7 +382,7 @@ function chooseBranch(state, choice) {
 }
 
 function roundsAllowed(state) {
-  return ROUNDS_WITHOUT_USER + (state.extra_rounds || 0);
+  return ROUNDS_WITHOUT_USER + countOf(state.extra_rounds);
 }
 
 // The report text of a finished Agent call: a string, or an array of text blocks.
@@ -660,7 +682,7 @@ function reviewerLaunch(hookPayload, sessionId) {
   const target = found.target;
   const number = noteBranch(sessionId, target, weigh(target.directory, target.branch));
   const state = loadFile(branchFile(target));
-  const rounds = state.rounds || 0;
+  const rounds = countOf(state.rounds);
   if (rounds >= roundsAllowed(state)) {
     logDecision(sessionId, { decision: 'deny-round', ...targetFields(target), rounds });
     return preToolAnswer('deny', sections(`Not started: review round ${rounds + 1}\n${targetLines(target)}`,
@@ -744,17 +766,21 @@ function record(hookPayload) {
   }
   const target = found.target;
   const callId = String(hookPayload.tool_use_id || '');
-  const launchedAt = (session.review_calls || {})[callId];
+  const launchedAt = String((session.review_calls || {})[callId] || '');
   if (launchedAt) updateSession(sessionId, (latest) => { delete (latest.review_calls || {})[callId]; });
   const moved = Boolean(launchedAt) && launchedAt !== target.tip;
-  const counted = !moved && (reportHasFields(agentReport(toolResponse)) || (session.reviewed_agents || []).includes(String(toolResponse.agentId || '')));
+  const agentId = String(toolResponse.agentId || '');
+  const counted = Boolean(launchedAt) && !moved
+    && (reportHasFields(agentReport(toolResponse)) || (Boolean(agentId) && listOf(session.reviewed_agents).includes(agentId)));
   const state = updateFile(branchFile(target), (latest) => {
-    latest.rounds = (latest.rounds || 0) + 1;
-    if (counted) latest.reviewed_tips = [...new Set([...(latest.reviewed_tips || []), target.tip])].slice(-20);
+    latest.rounds = countOf(latest.rounds) + 1;
+    if (counted) latest.reviewed_tips = [...new Set([...listOf(latest.reviewed_tips), target.tip])].slice(-20);
   });
   logDecision(sessionId, { decision: counted ? 'review-recorded' : 'review-not-counted', ...targetFields(target), tip: target.tip, rounds: state.rounds });
   const round = `Round ${state.rounds} of ${roundsAllowed(state)} is used.`;
   let note = `blastradius did not count this review: its report has no Necessity: and Sizing: lines. ${round}`;
+  // With no tip kept at launch (blastradius off then, the gate disabled, a hook timeout), which tip was read is unknown.
+  if (!launchedAt) note = `blastradius did not count this review: the gate did not see it start, so the tip it read is unknown. Run the reviewer again. ${round}`;
   if (moved) note = `blastradius did not count this review: ${target.branch} moved from ${launchedAt.slice(0, 7)} to ${shortTip(target)} while it ran. ${round}`;
   if (counted) note = `blastradius recorded this review for tip ${shortTip(target)} (round ${state.rounds} of ${roundsAllowed(state)}).`;
   return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: `${note}\n${targetLines(target)}` } };
@@ -766,7 +792,8 @@ function reviewer(hookPayload) {
   const sessionId = String(hookPayload.session_id || '');
   if (loadSession(sessionId).off) return null;
   if (reportHasFields(String(hookPayload.last_assistant_message || ''))) {
-    updateSession(sessionId, (latest) => { latest.reviewed_agents = [...(latest.reviewed_agents || []), String(hookPayload.agent_id || '')].slice(-50); });
+    const agentId = String(hookPayload.agent_id || '');
+    if (agentId) updateSession(sessionId, (latest) => { latest.reviewed_agents = [...listOf(latest.reviewed_agents), agentId].slice(-50); });
     return null;
   }
   if (hookPayload.stop_hook_active) return null;
@@ -857,18 +884,18 @@ function branchAction(action, sessionId, { pinned, choice } = {}) {
   }
   const target = chosen.target;
   if (action === 'review-ok') {
-    if ((loadFile(branchFile(target)).user_ok_tips || []).includes(target.tip)) {
+    if (listOf(loadFile(branchFile(target)).user_ok_tips).includes(target.tip)) {
       return `Already accepted: the tip below counts as reviewed. Nothing changed.\n${targetLines(target)}`;
     }
-    updateFile(branchFile(target), (latest) => { latest.user_ok_tips = [...(latest.user_ok_tips || []), target.tip].slice(-20); });
+    updateFile(branchFile(target), (latest) => { latest.user_ok_tips = [...listOf(latest.user_ok_tips), target.tip].slice(-20); });
     return `Accepted: the tip below counts as reviewed, by your say-so.\n${targetLines(target)}\nA new commit needs a review again.`;
   }
   const key = branchKey(target);
   const recent = state.round_granted && state.round_granted.key === key && Date.now() - state.round_granted.epoch < 60000;
   if (recent) return `Already allowed at ${state.round_granted.clock}. Nothing changed: a repeat within a minute adds no round.\n${targetLines(target)}`;
-  const after = updateFile(branchFile(target), (latest) => { latest.extra_rounds = (latest.extra_rounds || 0) + 1; });
+  const after = updateFile(branchFile(target), (latest) => { latest.extra_rounds = countOf(latest.extra_rounds) + 1; });
   updateSession(sessionId, (latest) => { latest.round_granted = { key, clock: clockTime(), epoch: Date.now() }; });
-  return `Allowed: one more review round on the branch below (${after.rounds || 0} run, ${roundsAllowed(after)} allowed).\n${targetLines(target)}`;
+  return `Allowed: one more review round on the branch below (${countOf(after.rounds)} run, ${roundsAllowed(after)} allowed).\n${targetLines(target)}`;
 }
 
 const ALL_ACTIONS = [...READ_ONLY_ACTIONS, ...LOOSENING_ACTIONS];

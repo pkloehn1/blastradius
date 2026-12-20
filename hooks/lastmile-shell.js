@@ -682,4 +682,5 @@ function numberedTargets(list) {
 // <<< copied region ends
 
 module.exports = { COPIED_FROM, COPIED_SHA256, tokenize, splitStages, programName, expandVariables, recognise, ParseFailure,
-  creationTarget, checkoutOf, repoRoot, gitBashDirectory, repositoryKey, targetLines, targetFields, refusedTargets, numberedTargets };
+  creationTarget, checkoutOf, repoRoot, gitBashDirectory, repositoryKey, targetLines, targetFields, refusedTargets, numberedTargets,
+  REFUSED_CAP };
