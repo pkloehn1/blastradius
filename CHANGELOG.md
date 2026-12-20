@@ -4,6 +4,17 @@ All notable changes to this plugin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org).
 
+## [0.2.1](https://github.com/pkloehn1/blastradius/compare/v0.2.0...v0.2.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* **hooks:** weigh a remote copy from its own merge base and take lastmile's parser ([1d8b2b6](https://github.com/pkloehn1/blastradius/commit/1d8b2b646a1d121a6db960dc35b48ea8b30c5d89))
+* **hooks:** weigh and approve the branch a request targets, not the session's ([070fc5f](https://github.com/pkloehn1/blastradius/commit/070fc5fcdf9c989e7a1f5cff7dd83637ad07a5b7))
+* **hooks:** weigh and approve the branch a request targets, not the session's ([4443007](https://github.com/pkloehn1/blastradius/commit/4443007a9fcf0a8f43110091cdb244414187070a))
+* **hooks:** weigh every remote's copy of a branch and read stored state strictly ([c332c27](https://github.com/pkloehn1/blastradius/commit/c332c27ebabc7ca06123c6e874e84b0bdd7d6b62))
+* **hooks:** weigh what a request publishes and count only a review the gate saw start ([d8d5f4b](https://github.com/pkloehn1/blastradius/commit/d8d5f4bdb35a7e8911dd44a711907989b34b6103))
+
 ## [0.2.0](https://github.com/pkloehn1/blastradius/compare/v0.1.0...v0.2.0) (2026-12-05)
 
 
