@@ -10,12 +10,15 @@ You review one branch. You change nothing: your shell is read-only, and a hook
 denies any command that writes. Read with `git diff`, `git log`, `git show`,
 `cat`, `grep` and `find`.
 
-Start from the merge base with the default branch:
+Your brief names the branch on one line, `Target: <checkout> <branch>`. Review
+that branch, in that checkout, at its tip; the review is recorded for that
+branch only. A hook refuses to start you without the line, so it is always
+there. Start from the branch's merge base with the default branch:
 
 ```text
-git merge-base HEAD origin/HEAD
-git diff --stat <merge base>
-git diff <merge base>
+git -C <checkout> merge-base <branch> origin/HEAD
+git -C <checkout> diff --stat <merge base> <branch>
+git -C <checkout> diff <merge base> <branch>
 ```
 
 Then work down this ladder for each part of the change, and stop at the first

@@ -57,10 +57,19 @@ Each action has three routes:
 | See the weight and the review state | `/blastradius:status` | `blastradius status` | "what does blastradius make of this?" | Nobody: it only reads |
 | Switch back on | `/blastradius:on` | `blastradius on` | "turn blastradius back on" | Nobody: it adds care; it works while blastradius is off |
 | Switch off for this session | `/blastradius:off` | `blastradius off` | "stop blastradius" | You: the slash command or the phrase, or Yes at the prompt |
-| Count this tip as reviewed without a review | `/blastradius:review-ok` | `blastradius review ok` | "skip the review, open the pull request" | You, the same ways |
-| Allow one more review round | `/blastradius:round` | `blastradius round ok` | "run the reviewer once more" | You, the same ways |
+| Count a branch's tip as reviewed without a review | `/blastradius:review-ok [n]` | `blastradius review ok [n]` | "skip the review, open the pull request" | You, the same ways |
+| Allow one more review round on a branch | `/blastradius:round [n]` | `blastradius round ok [n]` | "run the reviewer once more" | You, the same ways |
 
 `blastradius reset`, typed, also clears the session's state.
+
+`review-ok` and `round` apply to one branch from the session's list: every
+branch blastradius has weighed this session, in the order first weighed, each
+with a number it keeps for the session. With an empty list they grant nothing.
+With one branch, they apply to it. With several and no number, they apply
+nothing and show the numbered list. A number, digits only, picks that branch,
+as in `/blastradius:review-ok 2`; a denial prints its branch's number. Every
+answer names the branch in full. `review-ok` covers the tip the list shows: a
+newer commit needs a review.
 
 How each rule is held:
 - **The model cannot run the user-only three.** Their skills set
@@ -74,6 +83,12 @@ How each rule is held:
   - it lets `status` and `on` run at once;
   - it asks you about `off`, `review-ok` and `round`;
   - it denies an action that does not exist, with the list of valid ones.
+
+  `review-ok` and `round` take an optional number, `control review-ok <n>`.
+  The gate picks the branch when it asks, and the question names it, so a
+  branch weighed between the question and your Yes changes nothing. With
+  several branches and no number it asks you nothing; the model gets the
+  numbered list to put to you.
 
   The `record` hook applies the action only for the call the gate answered, so
   your No changes nothing. Any other form gets no answer from the gate, and
@@ -118,11 +133,33 @@ those from the skill text alone.
 `gh pr create`, `glab mr create`, a `gh api` pull-request POST or GraphQL
 mutation, and the MCP create-pull-request tools are recognised by structure,
 not text. On a heavy branch they are denied until a review is recorded for the
-branch's current tip. A denial reads:
+branch's current tip.
+
+The branch weighed is the one the request targets, found by the code copied
+from lastmile, as lastmile finds it:
+- **Repository:** the one `gh -R`, `glab mr create -R`, a `GH_REPO=` prefix, a
+  `gh api` path, a GitLab MCP `project_id` or a GitHub MCP `owner` and `repo`
+  names; else the `origin` of the directory the command runs in.
+- **Checkout:** that directory, moved by `cd`, `pushd`, `Set-Location` or
+  `git -C`; a Git Bash path such as `/c/work/shop` counts as `C:\work\shop`. It
+  must be a checkout of the repository: same forge, host and path.
+- **Branch:** the source branch the request names (`--head`, `-H`,
+  `--source-branch`, `-s`, MCP `head` or `source_branch`), else the checkout's
+  current branch. A branch not checked out is weighed from its commits alone.
+
+Refused with no override, in lastmile's words: a directory the gate cannot
+resolve, a repository or branch named two ways, a GraphQL `createPullRequest`,
+a repository the directory is not a checkout of, and a detached HEAD with no
+source branch named. Never the session's directory instead.
+
+Every denial, question, answer and status report shows the target in up to
+three lines, as lastmile does; each decision-log entry carries its key, branch
+and checkout. A denial reads:
 
 ```text
 Not created: pull request
-Repository: C:\work\shop
+Repository: acme/shop (GitHub, github.com)
+Checkout: C:\work\shop
 Branch: feat/cart (tip 1a2b3c4)
 
 Weight: heavy (2 of 3 changed paths)
@@ -133,9 +170,10 @@ Review: none recorded for tip 1a2b3c4.
   Rounds on this branch: 0 of 2.
 
 Choices:
-  1. Review this tip, then create it again:
-     run the blastradius:reviewer agent in the foreground
-  2. Create it without a review: the user says so, or types /blastradius:review-ok
+  1. Review this tip, then create it again: run the blastradius:reviewer
+     agent in the foreground, with this line in its brief:
+       Target: C:\work\shop feat/cart
+  2. Create it without a review: the user says so, or types /blastradius:review-ok 1
 
 For Claude:
   Stop and tell the user the weight and the two choices in plain words.
@@ -144,22 +182,27 @@ For Claude:
     "You asked to skip the review, so I am sending blastradius's review-ok;
     you will be asked to confirm."
   - then send, as the whole command:
-      node "<plugin>/hooks/blastradius.js" control review-ok
+      node "<plugin>/hooks/blastradius.js" control review-ok 1
   The user then confirms at the prompt.
 ```
 
 A review is recorded when the `blastradius:reviewer` agent finishes in the
-foreground and its report carries `Necessity:` and `Sizing:` lines. It covers
-the tip at that moment, so a fix round needs a review of its own. Each finished
-reviewer run counts as a round on the branch. A third round is denied until you
-type `/blastradius:round`. Records are kept per repository and branch, so a
-review from an earlier session still counts for the same tip.
+foreground and its report carries `Necessity:` and `Sizing:` lines. Its brief
+must name the branch on one line, `Target: <checkout> <branch>`, as the denial
+prints it. The review counts for that branch, at the tip it had when the
+reviewer started, and for no other. A launch with no such line, two, or one
+naming no existing checkout and branch is refused with the session's numbered
+list: a hook cannot offer a choice at an agent launch. A fix round needs a
+review of its own. Each finished reviewer run counts as a round on the branch;
+a third is denied until you type `/blastradius:round <n>`. Records are kept per
+repository and branch, so a review from an earlier session still counts for the
+same tip.
 
 When git cannot say, the creation is denied with the real cause and its fix:
 - git not found, including the case of a terminal opened before the install;
 - no default branch;
 - not a git repository;
-- a request for a repository other than this checkout's origin;
+- a branch the checkout does not have;
 - git's own first line of error.
 
 ### The reviewer agent (`agents/reviewer.md`, `gate`, `reviewer`)
@@ -193,9 +236,9 @@ still be asked about or denied by lastmile.
 
 | Id | Event | Does |
 |---|---|---|
-| `gate` | PreToolUse | Denies a pull or merge request on a heavy branch until a review is recorded for its tip; denies a third review round without you; keeps the reviewer's shell read-only; answers the model's control form; denies the model a Skill call for `/blastradius:off`, `review-ok` and `round` |
+| `gate` | PreToolUse | Denies a pull or merge request on a heavy target branch until a review is recorded for its tip, and one whose target it cannot read; denies a reviewer launch without a `Target:` line, and a third review round without you; keeps the reviewer's shell read-only; answers the model's control form; denies the model a Skill call for `/blastradius:off`, `review-ok` and `round` |
 | `remind` | PreToolUse | Gives the branch's weight at the first edit of a turn and at every delegation |
-| `record` | PostToolUse | Records a finished review round against the branch tip, and applies a control action for the one call the gate answered |
+| `record` | PostToolUse | Records a finished review round against the tip of the branch its brief's `Target:` line names, and applies a control action for the one call the gate answered |
 | `reviewer` | SubagentStop | Keeps the reviewer going once when its report lacks `Necessity:` or `Sizing:` |
 | `session` | SessionStart | Injects the core |
 | `subagent` | SubagentStart | Injects the core into each subagent |
@@ -222,8 +265,21 @@ directory, and files older than 14 days are pruned.
 - **Commands the parser cannot see:** a script file, `python -c`, a git alias,
   or a request made with `curl`, as for lastmile.
 - **The base branch:** the weight is taken against the default branch, even
-  when `--base` names another, and against the current branch, even when
-  `--head` names another.
+  when `--base` names another.
+- **A repository with no checkout where the command runs** cannot be weighed,
+  so a request for it is refused: `gh pr create -R other/repo` from a checkout
+  of another repository, or an MCP tool naming another project. Run it from a
+  checkout of the target. A numeric GitLab `project_id` never matches a
+  checkout's path, so it is refused the same way.
+- **A source branch only on the remote,** not in the checkout, cannot be
+  weighed, and is refused.
+- **The reminders** weigh the current branch of the session's directory, not
+  the repository a file edit is in.
+- **The list** keeps the last nine branches weighed. Records written before
+  branches were keyed by repository are not read: they grant nothing and age
+  out after 14 days.
+- **Copied wording:** a GraphQL refusal says "lastmile cannot read", since the
+  text comes from the copied code.
 - **A reviewer run in the background** is not recorded: its report is not in
   the result.
 - **Rounds** count each finished reviewer run, including one whose report was
@@ -325,10 +381,12 @@ verification and reach checks, never in the count of branches, reviews or
 pipelines: fewer branches with the same checks is not less care. blastradius
 can never lighten lastmile's gate.
 
-After lastmile changes its shell-parsing region, copy it again into
-`hooks/lastmile-shell.js` and update `COPIED_SHA256` and `COPIED_FROM`; the
-local test compares the copy with a lastmile checkout beside this one, or at
-`LASTMILE_SOURCE`, and CI has no such checkout.
+After lastmile changes anything from its `shell parsing` marker up to its
+`the gate` marker (shell parsing, recognising creations and identity), copy
+that span again into `hooks/lastmile-shell.js`, between its markers, and update
+`COPIED_SHA256` and `COPIED_FROM`; the local test compares the copy with a
+lastmile checkout beside this one, or at `LASTMILE_SOURCE`, and CI has no such
+checkout.
 
 ## Shared wording with lastmile
 
