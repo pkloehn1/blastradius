@@ -169,8 +169,9 @@ minimal *reach*.
 ## What the hooks check
 
 The plugin's hooks weigh a branch from the paths it changes, against its merge
-base with the default branch, including staged, unstaged and untracked files
-when the branch is the one checked out. The branch is the one a pull or merge
+base with the default branch: the commits always count, uncommitted work on
+the checked-out branch counts on top, and a remote's copy of the branch is
+weighed as well, or refused when it holds commits the branch lacks. The branch is the one a pull or merge
 request targets: its source branch where the command names one, else the
 current branch of the checkout the command runs in. They read the two lists
 below from this file.

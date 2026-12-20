@@ -477,11 +477,54 @@ test('origin\'s copy of the branch: commits the checkout lacks are refused; comm
   gitIn(repo, 'push', '-q', 'origin', 'feat/heavy:docs/light');
   gitIn(repo, 'fetch', '-q', 'origin');
   const pushedOver = reasonOf(blastradius.gate(toolPayload('gh pr create --head docs/light -t x', 'origin-copy', repo)));
-  assert.match(pushedOver, /origin\/docs\/light has commits the checkout's docs\/light does not/);
+  assert.match(pushedOver, /origin\/docs\/light holds an earlier copy of docs\/light/, 'neither holds the other: diverged');
   gitIn(repo, 'push', '-q', 'origin', 'feat/heavy'); // origin holds the heavy commit
   gitIn(repo, 'revert', '--no-edit', 'HEAD');
   commit(repo, { 'docs/b.md': 'b\n' }); // locally light again, ahead of origin
   assert.equal(outcome(blastradius.gate(toolPayload('gh pr create -t x', 'origin-copy', repo))), 'deny', 'origin\'s heavy commit is weighed');
+});
+
+test('every remote\'s copy of the branch counts: behind means pull, diverged means wait for the next push', () => {
+  const repo = makeRepo('every-remote', 'docs/light');
+  commit(repo, { 'docs/a.md': 'a\n' });
+  gitIn(repo, 'remote', 'add', 'upstream', gitIn(repo, 'remote', 'get-url', 'origin').trim());
+  gitIn(repo, 'switch', '-q', '-c', 'feat/heavy', 'main');
+  commit(repo, { 'src/app.js': 'module.exports = 2;\n' });
+  gitIn(repo, 'push', '-q', 'upstream', 'feat/heavy:docs/light');
+  const request = () => reasonOf(blastradius.gate(toolPayload('gh pr create --head docs/light -t x', 'every-remote', repo)));
+  const diverged = request();
+  assert.match(diverged, /upstream\/docs\/light holds an earlier copy of docs\/light/);
+  assert.match(diverged, /once the branch has been pushed again/);
+  assert.doesNotMatch(diverged, /Fix: pull|\bpush (?:the|it)\b/);
+  gitIn(repo, 'switch', '-q', 'docs/light');
+  commit(repo, { 'src/app.js': 'module.exports = 3;\n' }, 'heavy on top');
+  gitIn(repo, 'push', '-q', '-f', 'upstream', 'docs/light');
+  gitIn(repo, 'reset', '-q', '--hard', 'HEAD~1'); // the local branch is now behind upstream's copy
+  const behind = request();
+  assert.match(behind, /upstream\/docs\/light has commits the checkout's docs\/light does not/);
+  assert.match(behind, /Fix: pull, then try again\./);
+});
+
+test('session state is read strictly: a stored off of "false" does not switch the gate off', () => {
+  const repo = makeRepo('off-string');
+  commit(repo, { 'src/app.js': 'module.exports = 2;\n' });
+  blastradius.updateSession('off-string', (latest) => { latest.off = 'false'; });
+  assert.equal(outcome(createRequest('off-string', repo)), 'deny');
+  assert.match(contextOf(blastradius.expand(expandPayload('status', 'off-string', repo))), /blastradius is ON for this session/);
+  const launch = agentPayload('off-string', repo);
+  blastradius.gate(launch);
+  blastradius.updateSession('off-string', (latest) => { latest.review_calls[launch.tool_use_id] = 'not-a-tip'; });
+  assert.match(contextOf(blastradius.record(finishedReview(launch))), /the gate did not see it start/, 'a stored launch tip that is no tip');
+});
+
+test('a reviewer call with no tool_use_id cannot be tied to a tip, and says so', () => {
+  const repo = makeRepo('no-call-id');
+  commit(repo, { 'src/app.js': 'module.exports = 2;\n' });
+  const launch = { ...agentPayload('no-call-id', repo), tool_use_id: undefined };
+  blastradius.gate(launch);
+  const note = contextOf(blastradius.record(finishedReview(launch)));
+  assert.match(note, /did not count this review: the call has no tool_use_id, so blastradius cannot tie the review to a tip\./);
+  assert.equal(outcome(createRequest('no-call-id', repo)), 'deny');
 });
 
 test('a review whose launch the gate did not see is not counted, moved or not', () => {

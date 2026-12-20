@@ -109,7 +109,9 @@ them.
 
 The weight comes from the paths the branch changes, against its merge base with
 the default branch (`origin/HEAD`, else `origin/main`, `origin/master`, `main` or
-`master`). It includes committed, staged, unstaged and untracked files. The two
+`master`). The commits always count; for the checked-out branch, staged,
+unstaged and untracked files count on top; a remote's copy of the branch is
+weighed too, or refused (see below). The two
 lists live in `skills/blastradius/SKILL.md`, in the `blastradius-heavy` and
 `blastradius-light` blocks:
 
@@ -204,8 +206,12 @@ When git cannot say, the creation is denied with the real cause and its fix:
 - no default branch;
 - not a git repository;
 - a branch the checkout does not have;
-- a branch whose copy on `origin` has commits the checkout's branch lacks
-  (when the checkout is ahead, the commits on `origin` are weighed too);
+- a branch whose copy on any configured remote is ahead of it: "Fix: pull";
+- a branch whose remote copy has diverged from it (amended or rebased after a
+  push): the forge still holds the earlier copy, so the request waits until
+  the branch has been pushed again;
+- when the checkout is ahead of a remote copy, the commits that copy holds are
+  weighed too;
 - git's own first line of error.
 
 ### The reviewer agent (`agents/reviewer.md`, `gate`, `reviewer`)
@@ -285,6 +291,11 @@ directory, and files older than 14 days are pruned.
   before a reset can name another branch after it.
 - **The `Target:` line** is what the hook credits: it cannot tell that the
   brief's prose asked for another branch, so the line and the prose must agree.
+- **A push to a URL that matches no configured remote** writes no tracking
+  ref, so that copy is not seen; closing it needs a forge call, which is out
+  of scope.
+- **A tip that moves away and back** to the launch tip while a reviewer runs is
+  credited, since the hook compares the tip at launch and at the end.
 - **Copied wording:** a GraphQL refusal says "lastmile cannot read", since the
   text comes from the copied code.
 - **A reviewer run in the background** is not recorded: its report is not in

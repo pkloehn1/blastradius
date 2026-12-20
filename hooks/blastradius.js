@@ -70,6 +70,9 @@ function branchKey(target) {
 // A stored list or count as the hook wrote it, else empty: a string of tips would match a tip as a substring.
 const listOf = (value) => (Array.isArray(value) ? value : []);
 const countOf = (value) => (Number.isInteger(value) && value >= 0 ? value : 0);
+// off is stored as true; anything else, a string "false" included, leaves blastradius on.
+const isOff = (state) => state.off === true;
+const isTip = (value) => typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value);
 
 // A record written under any other key is never read here, so it grants nothing and ages out.
 function branchFile(target) {
@@ -256,9 +259,10 @@ function nameStatus(output) {
 
 // Every path a branch of the checkout changes (`branch`, else the current one), against its merge base with the
 // default branch. A request publishes commits, so the commits always count; for the checked-out branch, the staged,
-// unstaged and untracked changes count as well, never in their place. When origin's copy of the branch is behind
-// it, the commits that copy holds count too, since the forge may read it. Returns the weight, or the failure lines
-// when git cannot say. `detached` marks a HEAD on no branch, which no request can come from.
+// unstaged and untracked changes count as well, never in their place. A configured remote's copy of the branch may
+// be what the forge reads: one the branch is ahead of counts too, and one holding commits the branch lacks (behind,
+// or diverged by an amend or rebase after a push) is a failure, since its weight here would be a guess. Returns the
+// weight, or the failure lines when git cannot say. `detached` marks a HEAD on no branch, which no request can come from.
 function weigh(repo, branch = '') {
   const tipResult = git(repo, ['rev-parse', '-q', '--verify', branch ? `refs/heads/${branch}` : 'HEAD']);
   if (tipResult.missing || tipResult.timedOut) return { failure: gitFailure(tipResult, 'reading the branch tip') };
@@ -274,12 +278,21 @@ function weigh(repo, branch = '') {
   if (base.failure) return base;
   const mergeBase = git(repo, ['merge-base', tip, base.ref]);
   if (mergeBase.status !== 0) return { failure: gitFailure(mergeBase, `finding where ${name} left ${base.ref}`) };
-  const origin = git(repo, ['rev-parse', '-q', '--verify', `refs/remotes/origin/${name}`]).output.trim();
-  if (origin && origin !== tip && git(repo, ['merge-base', '--is-ancestor', origin, tip]).status !== 0) {
-    return { failure: [`origin/${name} has commits the checkout's ${name} does not,`, 'and the forge may read that copy.',
-      'Fix: bring the two together (pull, or push the local branch), then try again.'] };
+  const remotes = new Set(git(repo, ['remote']).output.split(/\r?\n/).filter(Boolean));
+  const copies = git(repo, ['for-each-ref', '--format=%(objectname) %(refname)', 'refs/remotes']).output.split(/\r?\n/)
+    .map((line) => /^(\S+) refs\/remotes\/(.+)$/.exec(line)).filter(Boolean)
+    .map(([, commit, shortName]) => ({ commit, shortName, remote: shortName.slice(0, shortName.length - name.length - 1) }))
+    .filter((copy) => copy.shortName.endsWith(`/${name}`) && remotes.has(copy.remote) && copy.commit !== tip);
+  for (const copy of copies) {
+    if (git(repo, ['merge-base', '--is-ancestor', copy.commit, tip]).status === 0) continue;
+    if (git(repo, ['merge-base', '--is-ancestor', tip, copy.commit]).status === 0) {
+      return { failure: [`${copy.shortName} has commits the checkout's ${name} does not,`, 'and the forge may read that copy.',
+        'Fix: pull, then try again.'] };
+    }
+    return { failure: [`${copy.shortName} holds an earlier copy of ${name}: the branch was`, 'amended or rebased after it was pushed, and the forge still holds',
+      'that copy. The request can be created once the branch has been pushed again.'] };
   }
-  const reads = [[mergeBase.output.trim(), tip], ...(origin && origin !== tip ? [[mergeBase.output.trim(), origin]] : []),
+  const reads = [[mergeBase.output.trim(), tip], ...copies.map((copy) => [mergeBase.output.trim(), copy.commit]),
     ...(checkedOut ? [[mergeBase.output.trim()]] : [])];
   const changes = [];
   for (const range of reads) {
@@ -562,7 +575,7 @@ function gate(hookPayload) {
   // Before the off check: switching back on must work while blastradius is off.
   const control = controlCall(hookPayload);
   if (control && control.exact) return controlAnswer(control, hookPayload, sessionId);
-  if (loadSession(sessionId).off) return null;
+  if (isOff(loadSession(sessionId))) return null;
   if (hookPayload.agent_type === REVIEWER_TYPE && (toolName === 'Bash' || toolName === 'PowerShell')) return reviewerShellAnswer(hookPayload);
   if (toolName === 'Agent' || toolName === 'Task') return reviewerLaunch(hookPayload, sessionId);
   const creations = recognise(hookPayload).filter((creation) => creation.kind === 'pull request');
@@ -715,7 +728,7 @@ const EDIT_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 function remind(hookPayload) {
   const sessionId = String(hookPayload.session_id || '');
   const state = loadSession(sessionId);
-  if (state.off) return null;
+  if (isOff(state)) return null;
   const toolName = String(hookPayload.tool_name || '');
   const repo = repoRoot(String(hookPayload.cwd || ''));
   const weight = repo ? weigh(repo) : null;
@@ -753,7 +766,7 @@ function record(hookPayload) {
   }
   const toolName = String(hookPayload.tool_name || '');
   if ((toolName !== 'Agent' && toolName !== 'Task') || String((hookPayload.tool_input || {}).subagent_type || '') !== REVIEWER_TYPE) return null;
-  if (session.off) return null;
+  if (isOff(session)) return null;
   const toolResponse = hookPayload.tool_response || {};
   if (toolResponse.status === 'async_launched') {
     return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'blastradius did not record this review: it runs in '
@@ -766,8 +779,9 @@ function record(hookPayload) {
   }
   const target = found.target;
   const callId = String(hookPayload.tool_use_id || '');
-  const launchedAt = String((session.review_calls || {})[callId] || '');
-  if (launchedAt) updateSession(sessionId, (latest) => { delete (latest.review_calls || {})[callId]; });
+  const stored = callId ? (session.review_calls || {})[callId] : undefined;
+  const launchedAt = isTip(stored) ? stored : '';
+  if (stored !== undefined) updateSession(sessionId, (latest) => { delete (latest.review_calls || {})[callId]; });
   const moved = Boolean(launchedAt) && launchedAt !== target.tip;
   const agentId = String(toolResponse.agentId || '');
   const counted = Boolean(launchedAt) && !moved
@@ -781,6 +795,7 @@ function record(hookPayload) {
   let note = `blastradius did not count this review: its report has no Necessity: and Sizing: lines. ${round}`;
   // With no tip kept at launch (blastradius off then, the gate disabled, a hook timeout), which tip was read is unknown.
   if (!launchedAt) note = `blastradius did not count this review: the gate did not see it start, so the tip it read is unknown. Run the reviewer again. ${round}`;
+  if (!callId) note = `blastradius did not count this review: the call has no tool_use_id, so blastradius cannot tie the review to a tip. ${round}`;
   if (moved) note = `blastradius did not count this review: ${target.branch} moved from ${launchedAt.slice(0, 7)} to ${shortTip(target)} while it ran. ${round}`;
   if (counted) note = `blastradius recorded this review for tip ${shortTip(target)} (round ${state.rounds} of ${roundsAllowed(state)}).`;
   return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: `${note}\n${targetLines(target)}` } };
@@ -790,7 +805,7 @@ function record(hookPayload) {
 function reviewer(hookPayload) {
   if (String(hookPayload.agent_type || '') !== REVIEWER_TYPE) return null;
   const sessionId = String(hookPayload.session_id || '');
-  if (loadSession(sessionId).off) return null;
+  if (isOff(loadSession(sessionId))) return null;
   if (reportHasFields(String(hookPayload.last_assistant_message || ''))) {
     const agentId = String(hookPayload.agent_id || '');
     if (agentId) updateSession(sessionId, (latest) => { latest.reviewed_agents = [...listOf(latest.reviewed_agents), agentId].slice(-50); });
@@ -820,20 +835,20 @@ function skillCore(skillFile = SKILL_FILE) {
 }
 
 function session(hookPayload) {
-  if (loadSession(String(hookPayload.session_id || '')).off) return null;
+  if (isOff(loadSession(String(hookPayload.session_id || '')))) return null;
   const core = skillCore();
   return core ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: core } } : null;
 }
 
 function subagent(hookPayload) {
   const core = skillCore();
-  if (!core || loadSession(String(hookPayload.session_id || '')).off) return null;
+  if (!core || isOff(loadSession(String(hookPayload.session_id || '')))) return null;
   return { hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: core } };
 }
 
 function statusReport(hookPayload, sessionId) {
   const state = loadSession(sessionId);
-  const lines = [`blastradius is ${state.off || gateMode() === 'off' ? 'OFF' : 'ON'} for this session${gateMode() === 'remind' ? ' (remind only: nothing is blocked)' : ''}.`];
+  const lines = [`blastradius is ${isOff(state) || gateMode() === 'off' ? 'OFF' : 'ON'} for this session${gateMode() === 'remind' ? ' (remind only: nothing is blocked)' : ''}.`];
   const here = checkoutOf(String(hookPayload.cwd || ''), 3000);
   const weight = here ? weigh(here.root) : null;
   if (weight && weight.failure) lines.push(`Could not weigh ${here.root}:`, ...weight.failure.map((line) => `  ${line}`));
@@ -855,18 +870,18 @@ function runAction(action, hookPayload, sessionId, chosen = {}) {
   const state = loadSession(sessionId);
   if (action === 'status') return statusReport(hookPayload, sessionId);
   if (action === 'off') {
-    if (state.off) return `blastradius was already OFF, since ${state.off_at}. Nothing changed.`;
+    if (isOff(state)) return `blastradius was already OFF, since ${state.off_at}. Nothing changed.`;
     updateSession(sessionId, (latest) => { latest.off = true; latest.off_at = clockTime(); });
     return 'blastradius is OFF for this session.\nType /blastradius:on to turn it back on.';
   }
   if (action === 'on') {
-    if (!state.off) return 'blastradius was already ON. Nothing changed.';
+    if (!isOff(state)) return 'blastradius was already ON. Nothing changed.';
     updateSession(sessionId, (latest) => { delete latest.off; delete latest.off_at; });
     return 'blastradius is ON again for this session.';
   }
   if (action === 'reset') {
     updateSession(sessionId, (latest) => { for (const key of Object.keys(latest)) delete latest[key]; });
-    return `blastradius is ON${state.off ? ' again' : ''}. This session's blastradius state is cleared.`;
+    return `blastradius is ON${isOff(state) ? ' again' : ''}. This session's blastradius state is cleared.`;
   }
   return '';
 }
