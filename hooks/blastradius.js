@@ -17,7 +17,8 @@
 
 const fileSystem = require('node:fs');
 const pathTools = require('node:path');
-const { splitStages, programName, recognise, ParseFailure } = require('./lastmile-shell.js');
+const { splitStages, programName, recognise, ParseFailure, creationTarget, checkoutOf, repoRoot, gitBashDirectory, repositoryKey,
+  targetLines, targetFields, refusedTargets, numberedTargets, REFUSED_CAP } = require('./lastmile-shell.js');
 
 const PLUGIN_ROOT = pathTools.join(__dirname, '..');
 const SKILL_FILE = pathTools.join(PLUGIN_ROOT, 'skills', 'blastradius', 'SKILL.md');
@@ -47,7 +48,7 @@ function clockTime() {
 }
 
 // ------------------------------------------------------------------ state
-// Two kinds: one file per session (off, turn, pending control calls), and one file per repository and
+// Two kinds: one file per session (off, turn, pending calls, the branches weighed), and one file per repository and
 // branch (review rounds and the tips they covered), which outlives the session that wrote it.
 
 function stateDir() {
@@ -59,8 +60,25 @@ function sessionFile(sessionId) {
   return pathTools.join(stateDir(), 'sessions', `${String(sessionId || 'none').replace(/[^A-Za-z0-9_-]/g, '_')}.json`);
 }
 
-function branchFile(repo, branch) {
-  const key = require('node:crypto').createHash('sha256').update(`${repo}\n${branch}`).digest('hex').slice(0, 32);
+// One branch of one repository. The copied withRefusal keys by repository alone, and blastradius approves one
+// branch, so this key is built here; as JSON, since a local checkout's path and a branch name can both hold any
+// separator a plain join would use.
+function branchKey(target) {
+  return JSON.stringify([repositoryKey(target), target.branch]);
+}
+
+// A stored list or count as the hook wrote it, else empty: a string of tips would match a tip as a substring.
+const listOf = (value) => (Array.isArray(value) ? value : []);
+const countOf = (value) => (Number.isInteger(value) && value >= 0 ? value : 0);
+// Each distinct remote copy of a branch costs git calls on every gated call; past this many, stale remotes are likelier.
+const MAX_REMOTE_COPIES = 8;
+// off is stored as true; anything else, a string "false" included, leaves blastradius on.
+const isOff = (state) => state.off === true;
+const isTip = (value) => typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value);
+
+// A record written under any other key is never read here, so it grants nothing and ages out.
+function branchFile(target) {
+  const key = require('node:crypto').createHash('sha256').update(branchKey(target)).digest('hex').slice(0, 32);
   return pathTools.join(stateDir(), 'branches', `${key}.json`);
 }
 
@@ -157,17 +175,6 @@ function git(repo, gitArguments) {
   return runCommand(gitProgram(), ['-C', repo, ...gitArguments]);
 }
 
-// The nearest ancestor holding .git, found without running git.
-function repoRoot(directory) {
-  let candidate = pathTools.resolve(directory || '.');
-  for (;;) {
-    if (fileSystem.existsSync(pathTools.join(candidate, '.git'))) return candidate;
-    const parent = pathTools.dirname(candidate);
-    if (parent === candidate) return '';
-    candidate = parent;
-  }
-}
-
 // The first line of a tool's own error, trimmed, with anything shaped like a token removed.
 function firstErrorLine(errorText) {
   const line = String(errorText).replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/).map((text) => text.trim()).find(Boolean) || '';
@@ -235,24 +242,10 @@ function defaultRef(repo) {
     'Fix: run `git remote set-head origin --auto`, or create a main branch.'] };
 }
 
-// Every path the branch changes, against its merge base with the default branch: committed, staged,
-// unstaged and untracked. Returns the weight, or the failure lines when git cannot say.
-function weigh(repo) {
-  const tipResult = git(repo, ['rev-parse', '-q', '--verify', 'HEAD']);
-  if (tipResult.missing || tipResult.timedOut) return { failure: gitFailure(tipResult, 'reading the branch tip') };
-  if (tipResult.status !== 0) return { failure: ['This repository has no commit yet, so there is nothing to weigh.'] };
-  const tip = tipResult.output.trim();
-  const branch = git(repo, ['symbolic-ref', '-q', '--short', 'HEAD']).output.trim() || `detached at ${tip.slice(0, 7)}`;
-  const base = defaultRef(repo);
-  if (base.failure) return base;
-  const mergeBase = git(repo, ['merge-base', 'HEAD', base.ref]);
-  if (mergeBase.status !== 0) return { failure: gitFailure(mergeBase, `finding where ${branch} left ${base.ref}`) };
-  const changed = git(repo, ['diff', '--name-status', '-M', '-z', mergeBase.output.trim(), '--']);
-  if (changed.status !== 0) return { failure: gitFailure(changed, 'listing the changed paths') };
-  const untracked = git(repo, ['ls-files', '--others', '--exclude-standard', '-z']);
-  if (untracked.status !== 0) return { failure: gitFailure(untracked, 'listing untracked files') };
+// `git diff --name-status -z` output as changes; a rename or copy carries its old path.
+function nameStatus(output) {
   const changes = [];
-  const fields = changed.output.split('\0').filter(Boolean);
+  const fields = output.split('\0').filter(Boolean);
   for (let position = 0; position < fields.length;) {
     const status = fields[position][0];
     if (status === 'R' || status === 'C') {
@@ -263,14 +256,77 @@ function weigh(repo) {
       position += 2;
     }
   }
+  return changes;
+}
+
+// Every path a branch of the checkout changes (`branch`, else the current one), against its merge base with the
+// default branch. A request publishes commits, so the commits always count; for the checked-out branch, the staged,
+// unstaged and untracked changes count as well, never in their place. A configured remote's copy of the branch may
+// be what the forge reads: one the branch is ahead of counts too, and one holding commits the branch lacks (behind,
+// or diverged) is a failure, since its weight here would be a guess. Each copy is read from its own merge base. Returns the
+// weight, or the failure lines when git cannot say. `detached` marks a HEAD on no branch, which no request can come from.
+function weigh(repo, branch = '') {
+  const tipResult = git(repo, ['rev-parse', '-q', '--verify', branch ? `refs/heads/${branch}` : 'HEAD']);
+  if (tipResult.missing || tipResult.timedOut) return { failure: gitFailure(tipResult, 'reading the branch tip') };
+  if (tipResult.status !== 0) {
+    return { failure: [branch ? `Branch ${branch} is not in this checkout, so there is nothing to weigh.`
+      : 'This repository has no commit yet, so there is nothing to weigh.'] };
+  }
+  const tip = tipResult.output.trim();
+  const current = git(repo, ['symbolic-ref', '-q', '--short', 'HEAD']).output.trim();
+  const name = branch || current || `detached at ${tip.slice(0, 7)}`;
+  const checkedOut = name === current; // another branch's working tree is not this one
+  const base = defaultRef(repo);
+  if (base.failure) return base;
+  const mergeBase = git(repo, ['merge-base', tip, base.ref]);
+  if (mergeBase.status !== 0) return { failure: gitFailure(mergeBase, `finding where ${name} left ${base.ref}`) };
+  const remotes = new Set(git(repo, ['remote']).output.split(/\r?\n/).filter(Boolean));
+  const copies = git(repo, ['for-each-ref', '--format=%(objectname) %(refname)', 'refs/remotes']).output.split(/\r?\n/)
+    .map((line) => /^(\S+) refs\/remotes\/(.+)$/.exec(line)).filter(Boolean)
+    .map(([, commit, shortName]) => ({ commit, shortName, remote: shortName.slice(0, shortName.length - name.length - 1) }))
+    .filter((copy) => copy.shortName.endsWith(`/${name}`) && remotes.has(copy.remote) && copy.commit !== tip)
+    .filter((copy, index, all) => all.findIndex((other) => other.commit === copy.commit) === index);
+  if (copies.length > MAX_REMOTE_COPIES) {
+    return { failure: [`${copies.length} remote copies of ${name} hold different commits, more than the ${MAX_REMOTE_COPIES}`,
+      'blastradius reads. Fix: prune stale remotes (git remote prune <remote>, or remove', 'remotes no longer used), then try again.'] };
+  }
+  const reads = [[mergeBase.output.trim(), tip]];
+  for (const copy of copies) {
+    const ahead = git(repo, ['merge-base', '--is-ancestor', copy.commit, tip]);
+    if (ahead.status !== 0 && ahead.status !== 1) return { failure: gitFailure(ahead, `comparing ${copy.shortName} with ${name}`) };
+    if (ahead.status === 1) {
+      const behind = git(repo, ['merge-base', '--is-ancestor', tip, copy.commit]);
+      if (behind.status !== 0 && behind.status !== 1) return { failure: gitFailure(behind, `comparing ${name} with ${copy.shortName}`) };
+      if (behind.status === 0) {
+        return { failure: [`${copy.shortName} has commits the checkout's ${name} does not,`, 'and the forge may read that copy.',
+          'Fix: pull, then try again.'] };
+      }
+      return { failure: [`${copy.shortName} has diverged from ${name}: an amend or rebase after a push,`,
+        'or commits pushed by someone else. The request can be created once the two agree.'] };
+    }
+    // Its own merge base, so commits the branch took from the default branch after the push are not counted as its change.
+    const copyBase = git(repo, ['merge-base', copy.commit, base.ref]);
+    if (copyBase.status !== 0) return { failure: gitFailure(copyBase, `finding where ${copy.shortName} left ${base.ref}`) };
+    reads.push([copyBase.output.trim(), copy.commit]);
+  }
+  if (checkedOut) reads.push([mergeBase.output.trim()]);
+  const changes = [];
+  for (const range of reads) {
+    const changed = git(repo, ['diff', '--name-status', '-M', '-z', ...range, '--']);
+    if (changed.status !== 0) return { failure: gitFailure(changed, 'listing the changed paths') };
+    changes.push(...nameStatus(changed.output));
+  }
+  const untracked = checkedOut ? git(repo, ['ls-files', '--others', '--exclude-standard', '-z']) : { status: 0, output: '' };
+  if (untracked.status !== 0) return { failure: gitFailure(untracked, 'listing untracked files') };
   for (const filePath of untracked.output.split('\0').filter(Boolean)) changes.push({ status: '?', path: filePath });
   const lists = pathLists();
   const heavy = [];
   for (const change of changes) {
     const reason = pathReason(lists, change);
-    if (reason) heavy.push({ path: change.path, reason });
+    if (reason && !heavy.some((entry) => entry.path === change.path)) heavy.push({ path: change.path, reason });
   }
-  return { repo, branch, tip, base: base.ref, changes, heavy, isHeavy: heavy.length > 0 };
+  const paths = [...new Set(changes.map((change) => change.path))];
+  return { repo, branch: name, detached: !branch && !current, tip, base: base.ref, changes: paths, heavy, isHeavy: heavy.length > 0 };
 }
 
 // Why one changed path is heavy, or '' when it is shown light.
@@ -311,26 +367,51 @@ function weightSection(weight) {
 
 // ------------------------------------------------------------------ reviews
 
-function branchState(weight) {
-  return loadFile(branchFile(weight.repo, weight.branch));
+// `target` is a repository's identity with a branch and its tip, as creationTarget gives it.
+function reviewedAtTip(target) {
+  const state = loadFile(branchFile(target));
+  return listOf(state.reviewed_tips).includes(target.tip) || listOf(state.user_ok_tips).includes(target.tip);
 }
 
-function reviewedAtTip(weight) {
-  const state = branchState(weight);
-  return (state.reviewed_tips || []).includes(weight.tip) || (state.user_ok_tips || []).includes(weight.tip);
-}
-
-function reviewSection(weight) {
-  const state = branchState(weight);
-  const tips = state.reviewed_tips || [];
-  if ((state.user_ok_tips || []).includes(weight.tip)) return `Review: the user accepted tip ${shortTip(weight)} without one.`;
-  if (tips.includes(weight.tip)) return `Review: recorded for tip ${shortTip(weight)}.`;
+function reviewSection(target) {
+  const state = loadFile(branchFile(target));
+  const tips = listOf(state.reviewed_tips);
+  if (listOf(state.user_ok_tips).includes(target.tip)) return `Review: the user accepted tip ${shortTip(target)} without one.`;
+  if (tips.includes(target.tip)) return `Review: recorded for tip ${shortTip(target)}.`;
   const earlier = tips.length ? `\n  The last review covered ${tips[tips.length - 1].slice(0, 7)}; the branch has moved since.` : '';
-  return `Review: none recorded for tip ${shortTip(weight)}.${earlier}\n  Rounds on this branch: ${state.rounds || 0} of ${roundsAllowed(state)}.`;
+  return `Review: none recorded for tip ${shortTip(target)}.${earlier}\n  Rounds on this branch: ${countOf(state.rounds)} of ${roundsAllowed(state)}.`;
+}
+
+// Note a branch this session weighed, in lastmile's refused-list shape plus its weight: an entry already listed is
+// updated where it stands and keeps its number; a new one gets a number the session has never given. Returns the
+// entry's number.
+function noteBranch(sessionId, target, weight) {
+  const key = branchKey(target);
+  const state = updateSession(sessionId, (latest) => {
+    const entries = refusedTargets(latest.weighed);
+    const older = entries.find((entry) => entry.key === key);
+    const next = Math.max(countOf(latest.weighed_count), ...entries.map((entry) => entry.number)) + 1;
+    const entry = { key, number: older ? older.number : next, forge: target.forge, host: target.host, repo: target.repo,
+      branch: target.branch, tip: target.tip, directory: target.directory, clock: clockTime(),
+      weight: weight.failure ? '' : weight.isHeavy ? 'heavy' : 'light' };
+    latest.weighed = older ? entries.map((each) => (each === older ? entry : each)) : [...entries, entry].slice(-REFUSED_CAP);
+    if (!older) latest.weighed_count = next;
+  });
+  return (refusedTargets(state.weighed).find((entry) => entry.key === key) || {}).number;
+}
+
+// The weighed branch an approval applies to, as { target }; else { why, list } saying why none is chosen.
+// A choice is the number an entry was shown with, digits only.
+function chooseBranch(state, choice) {
+  const list = refusedTargets(state.weighed);
+  if (!list.length) return { why: 'no branch has been weighed this session, so there is nothing to apply it to.', list };
+  if (!choice && list.length > 1) return { why: `${list.length} branches were weighed this session; choose one by its number:`, list };
+  const chosen = choice ? /^\d+$/.test(choice) && list.find((entry) => entry.number === Number(choice)) : list[0];
+  return chosen ? { target: chosen } : { why: `there is no number ${choice}; choose one of these:`, list };
 }
 
 function roundsAllowed(state) {
-  return ROUNDS_WITHOUT_USER + (state.extra_rounds || 0);
+  return ROUNDS_WITHOUT_USER + countOf(state.extra_rounds);
 }
 
 // The report text of a finished Agent call: a string, or an array of text blocks.
@@ -366,13 +447,14 @@ function preToolContext(text) {
 
 const READ_ONLY_ACTIONS = ['status', 'on'];
 const LOOSENING_ACTIONS = ['off', 'review-ok', 'round'];
-const CONTROL_EXACT = /^\s*node(?:\.exe)?\s+(?:"([^"$`]+)"|'([^']+)'|([^\s"'$`;&|<>()]+))\s+control\s+([A-Za-z-]+)\s*$/;
+const CONTROL_EXACT = /^\s*node(?:\.exe)?\s+(?:"([^"$`]+)"|'([^']+)'|([^\s"'$`;&|<>()]+))\s+control\s+([A-Za-z-]+)(?:\s+(\d+))?\s*$/;
+const NUMBERED_ACTIONS = ['review-ok', 'round'];
 const CONTROL_MENTION = /blastradius\.js\b[\s\S]*\bcontrol\b/;
 // Claude Code can show a permission prompt in these modes (permission-modes docs); in any other, an ask never reaches the user.
 const PROMPTING_MODES = new Set(['default', 'acceptEdits', 'plan', 'auto']);
-const USER_COMMAND = { off: '/blastradius:off (or type: blastradius off)', 'review-ok': '/blastradius:review-ok (or type: blastradius review ok)',
-  round: '/blastradius:round (or type: blastradius round ok)' };
-const VALID_CONTROL = 'Valid actions: status, on (sent at once); off, review-ok, round (the user confirms each).';
+const USER_COMMAND = { off: '/blastradius:off (or type: blastradius off)',
+  'review-ok': '/blastradius:review-ok [n] (or type: blastradius review ok [n])', round: '/blastradius:round [n] (or type: blastradius round ok [n])' };
+const VALID_CONTROL = 'Valid actions: status, on (sent at once); off, review-ok [n], round [n] (the user confirms each).';
 
 function samePath(first, second) {
   const normal = (text) => pathTools.resolve(text).replace(/\\/g, '/');
@@ -388,56 +470,52 @@ function controlCall(hookPayload) {
   const found = CONTROL_EXACT.exec(commandText);
   const scriptPath = found ? found[1] || found[2] || found[3] : '';
   if (!found || !samePath(scriptPath, __filename)) return { exact: false };
-  return { exact: true, action: found[4].toLowerCase() };
-}
-
-// The repository, branch and tip a review action is about, or the lines saying why there is none.
-function reviewTarget(hookPayload) {
-  const repo = repoRoot(String(hookPayload.cwd || ''));
-  if (!repo) return { failure: ['The working directory is not inside a git repository.'] };
-  const tipResult = git(repo, ['rev-parse', '-q', '--verify', 'HEAD']);
-  if (tipResult.status !== 0) return { failure: gitFailure(tipResult, 'reading the branch tip') };
-  const tip = tipResult.output.trim();
-  const branch = git(repo, ['symbolic-ref', '-q', '--short', 'HEAD']).output.trim() || `detached at ${tip.slice(0, 7)}`;
-  return { repo, branch, tip };
+  return { exact: true, action: found[4].toLowerCase(), choice: found[5] || '' };
 }
 
 function controlAnswer(control, hookPayload, sessionId) {
   const action = control.action;
+  if (control.choice && !NUMBERED_ACTIONS.includes(action) && [...READ_ONLY_ACTIONS, ...LOOSENING_ACTIONS].includes(action)) {
+    return preToolAnswer('deny', sections(`Not done: blastradius ${action} ${control.choice}`, 'Why: only review-ok and round take a number.',
+      `For Claude:\n  Send control ${action} alone, if that is what the user asked for.`));
+  }
   if (![...READ_ONLY_ACTIONS, ...LOOSENING_ACTIONS].includes(action)) {
     return preToolAnswer('deny', sections(`Not done: blastradius has no action "${action}".`,
-      'Valid actions:\n  status, on              sent at once\n  off, review-ok, round   the user confirms each',
+      'Valid actions:\n  status, on                    sent at once\n  off, review-ok [n], round [n]  the user confirms each',
       'For Claude:\n  Pick the one the user asked for, or ask them which they mean.'));
   }
   const callId = String(hookPayload.tool_use_id || '');
   if (!callId) return preToolAnswer('deny', sections(`Not done: blastradius ${action}`, 'Why: this call has no tool_use_id,\nso blastradius cannot tie the action to it.'));
   const loosening = LOOSENING_ACTIONS.includes(action);
+  const chosen = NUMBERED_ACTIONS.includes(action) ? chooseBranch(loadSession(sessionId), control.choice) : {};
+  const chosenFields = NUMBERED_ACTIONS.includes(action) ? targetFields(chosen.target) : {};
   if (loosening && hookPayload.agent_id) {
-    logDecision(sessionId, { decision: 'deny-subagent-control', action });
+    logDecision(sessionId, { decision: 'deny-subagent-control', action, ...chosenFields });
     return preToolAnswer('deny', sections(`Not done: blastradius ${action}`, 'Why: a subagent cannot send it, and has no override.',
       'For the subagent:\n  Report to your caller what you wanted and why.'));
   }
   const mode = String(hookPayload.permission_mode || '');
   if (loosening && !PROMPTING_MODES.has(mode)) {
-    logDecision(sessionId, { decision: 'deny-no-prompt', action, mode });
+    logDecision(sessionId, { decision: 'deny-no-prompt', action, mode, ...chosenFields });
     return preToolAnswer('deny', sections(`Not done: blastradius ${action}`,
       `Why: in permission mode "${mode || 'unknown'}" Claude Code cannot ask the user to confirm,\n`
       + `so blastradius takes ${action} only from the user.`,
       `For Claude:\n  Tell the user they can type ${USER_COMMAND[action]}.`));
   }
-  const pending = { action };
-  if (action === 'review-ok' || action === 'round') {
-    const target = reviewTarget(hookPayload);
-    if (target.failure) return preToolAnswer('deny', sections(`Not done: blastradius ${action}`, `Why:\n${target.failure.map((line) => `  ${line}`).join('\n')}`));
-    Object.assign(pending, target);
+  if (NUMBERED_ACTIONS.includes(action) && !chosen.target) {
+    return preToolAnswer('deny', sections(`Not done: blastradius ${action}`, `Why: ${chosen.why}`, numberedTargets(chosen.list),
+      chosen.list.length ? 'For Claude:\n  Show the user this list and ask which one they mean.\n'
+        + `  Then send control ${action} <n> alone, for the user to confirm.` : ''));
   }
+  // The target is pinned now, so a branch weighed between this question and its confirmation changes nothing.
+  const pending = { action, ...(chosen.target ? { target: chosen.target } : {}) };
   updateSession(sessionId, (latest) => { latest.control_calls = { ...(latest.control_calls || {}), [callId]: pending }; });
-  logDecision(sessionId, { decision: loosening ? 'ask-control' : 'allow-control', action });
+  logDecision(sessionId, { decision: loosening ? 'ask-control' : 'allow-control', action, ...chosenFields });
   if (!loosening) return preToolAnswer('allow', `blastradius ${action}`);
   const question = {
     off: 'blastradius: switch blastradius OFF for this session?',
-    'review-ok': `blastradius: count this tip as reviewed, without a review?\nRepository: ${pending.repo}\nBranch: ${pending.branch} (tip ${String(pending.tip).slice(0, 7)})`,
-    round: `blastradius: allow one more review round on this branch?\nRepository: ${pending.repo}\nBranch: ${pending.branch}`,
+    'review-ok': `blastradius: count this tip as reviewed, without a review?\n${chosen.target && targetLines(chosen.target)}`,
+    round: `blastradius: allow one more review round on this branch?\n${chosen.target && targetLines(chosen.target)}`,
   }[action];
   return preToolAnswer('ask', sections(question, 'Approve only if you asked for it.'));
 }
@@ -513,9 +591,9 @@ function gate(hookPayload) {
   // Before the off check: switching back on must work while blastradius is off.
   const control = controlCall(hookPayload);
   if (control && control.exact) return controlAnswer(control, hookPayload, sessionId);
-  if (loadSession(sessionId).off) return null;
+  if (isOff(loadSession(sessionId))) return null;
   if (hookPayload.agent_type === REVIEWER_TYPE && (toolName === 'Bash' || toolName === 'PowerShell')) return reviewerShellAnswer(hookPayload);
-  if (toolName === 'Agent' || toolName === 'Task') return roundAnswer(hookPayload, sessionId);
+  if (toolName === 'Agent' || toolName === 'Task') return reviewerLaunch(hookPayload, sessionId);
   const creations = recognise(hookPayload).filter((creation) => creation.kind === 'pull request');
   if (!creations.length) return null;
   try { // a pull request is recognised: from here on, any failure denies
@@ -526,39 +604,66 @@ function gate(hookPayload) {
   }
 }
 
+// A pull request whose target the gate cannot know is refused with no override: there is no branch to weigh.
+// The wording is lastmile's, so the two plugins refuse one call alike.
+function unknownTarget(found, sessionId) {
+  if (found.refusal === 'ambiguous') {
+    logDecision(sessionId, { decision: 'deny-ambiguous', target: '' });
+    return preToolAnswer('deny', sections('Not created: pull request', `Why: ${found.text}.\nFix: name it one way, then try again.`));
+  }
+  if (found.refusal === 'unreadable') {
+    logDecision(sessionId, { decision: 'deny-unreadable', target: '' });
+    return preToolAnswer('deny', sections('Not created: pull request', `Why: ${found.text}.`,
+      'For Claude:\n  Use gh pr create or glab mr create, or POST to\n  repos/<owner>/<repo>/pulls, then try again.'));
+  }
+  logDecision(sessionId, { decision: 'deny-unresolved', target: '', directory: found.text });
+  return preToolAnswer('deny', sections('Not created: pull request',
+    `Why: it runs in a directory blastradius cannot resolve:\n  ${found.text}`,
+    'For Claude:\n  Name the directory literally, as an existing path, in cd, pushd,\n'
+    + '  Set-Location or git -C (no variable, no substitution), outside any\n'
+    + '  group or condition, joined to the creation by &&, then try again.'));
+}
+
 function decide(hookPayload, sessionId, creations) {
-  const cwd = String(hookPayload.cwd || '');
+  const cwd = String(hookPayload.cwd || process.cwd());
   const seen = new Set();
   for (const creation of creations) {
-    const resolvable = creation.directory && fileSystem.existsSync(creation.directory);
-    const repo = repoRoot(resolvable ? creation.directory : cwd);
-    if (seen.has(repo)) continue;
-    seen.add(repo);
-    const heading = `Not created: pull request\nRepository: ${repo || 'none found'}`;
+    const found = creationTarget(creation, cwd, String(hookPayload.tool_name || ''));
+    if (found.refusal) return unknownTarget(found, sessionId);
+    let target = found.target;
+    const heading = () => ['Not created: pull request', targetLines(target)].filter(Boolean).join('\n');
     const failed = (lines) => {
-      logDecision(sessionId, { decision: 'deny-unweighed', repo });
-      return preToolAnswer('deny', sections(heading, `Could not weigh the branch:\n${lines.map((line) => `  ${line}`).join('\n')}`,
+      logDecision(sessionId, { decision: 'deny-unweighed', ...targetFields(target) });
+      return preToolAnswer('deny', sections(heading(), `Could not weigh the branch:\n${lines.map((line) => `  ${line}`).join('\n')}`,
         'For Claude:\n  Stop and tell the user what blastradius could not read, and the fix.'));
     };
-    if (!repo) return failed(['The working directory is not inside a git repository.']);
-    if (creation.repoSlug) {
-      const origin = git(repo, ['remote', 'get-url', 'origin']).output.trim().toLowerCase();
-      if (!origin.includes(creation.repoSlug.toLowerCase().replace(/\.git$/, ''))) {
-        return failed([`The request is for ${creation.repoSlug}, which is not this checkout's origin.`,
-          'blastradius can only weigh the checkout it runs in.']);
-      }
+    if (!found.here) return failed(['The working directory is not inside a git repository.']);
+    // shortcut: a target the command's directory is not a checkout of (a project named by -R, project_id, or owner and
+    // repo) is refused, since its branch cannot be weighed; upgrade by weighing it in a checkout of it listed this
+    // session, if refusing such requests gets in the way.
+    if (!target.directory) {
+      logDecision(sessionId, { decision: 'deny-no-checkout', ...targetFields(target) });
+      return preToolAnswer('deny', sections(heading(),
+        `Why: blastradius weighs a branch in a local checkout of its repository,\nand the directory this runs in is not one:\n  ${found.here.root}`,
+        'For Claude:\n  Run it from a checkout of that repository, with cd joined to it\n  by &&, then try again.'));
     }
-    const weight = weigh(repo);
+    const weight = weigh(target.directory, target.branch);
     if (weight.failure) return failed(weight.failure);
-    if (!weight.isHeavy || reviewedAtTip(weight)) {
-      logDecision(sessionId, { decision: weight.isHeavy ? 'pass-reviewed' : 'pass-light', repo, tip: weight.tip });
+    if (weight.detached) return failed(['HEAD is detached, so there is no branch to weigh.', 'Fix: name the branch with --head or --source-branch.']);
+    target = { ...target, branch: weight.branch, tip: weight.tip };
+    if (seen.has(branchKey(target))) continue;
+    seen.add(branchKey(target));
+    const number = noteBranch(sessionId, target, weight);
+    if (!weight.isHeavy || reviewedAtTip(target)) {
+      logDecision(sessionId, { decision: weight.isHeavy ? 'pass-reviewed' : 'pass-light', ...targetFields(target), tip: target.tip });
       continue;
     }
-    logDecision(sessionId, { decision: 'deny-unreviewed', repo, tip: weight.tip, heavy: weight.heavy.length });
-    return preToolAnswer('deny', sections(`${heading}\nBranch: ${weight.branch} (tip ${shortTip(weight)})`,
-      weightSection(weight), reviewSection(weight),
-      'Choices:\n  1. Review this tip, then create it again:\n     run the blastradius:reviewer agent in the foreground\n'
-      + '  2. Create it without a review: the user says so, or types /blastradius:review-ok',
+    logDecision(sessionId, { decision: 'deny-unreviewed', ...targetFields(target), tip: target.tip, heavy: weight.heavy.length });
+    return preToolAnswer('deny', sections(heading(), weightSection(weight), reviewSection(target),
+      'Choices:\n  1. Review this tip, then create it again: run the blastradius:reviewer\n'
+      + '     agent in the foreground, with this line in its brief:\n'
+      + `       Target: ${target.directory} ${target.branch}\n`
+      + `  2. Create it without a review: the user says so, or types /blastradius:review-ok ${number}`,
       'For Claude:\n'
       + '  Stop and tell the user the weight and the two choices in plain words.\n'
       + '  Skip the review only after the user says so in their own words. Then:\n'
@@ -566,34 +671,70 @@ function decide(hookPayload, sessionId, creations) {
       + '    "You asked to skip the review, so I am sending blastradius\'s review-ok;\n'
       + '    you will be asked to confirm."\n'
       + '  - then send, as the whole command:\n'
-      + `      node "${__filename}" control review-ok\n`
+      + `      node "${__filename}" control review-ok ${number}\n`
       + '  The user then confirms at the prompt.'));
   }
   return null;
 }
 
-// A third review round on one branch needs the user.
-function roundAnswer(hookPayload, sessionId) {
+// The checkout and branch a reviewer's brief names on its `Target: <checkout> <branch>` line, as { target }; else
+// { why }. A hook cannot offer a choice at an agent launch, so the line is required. A path holding spaces is read up
+// to the last word, which is the branch: a branch name holds no space.
+function briefTarget(hookPayload) {
+  const brief = String((hookPayload.tool_input || {}).prompt || '');
+  const named = [...new Set([...brief.matchAll(/^[^\w\n]*Target:[ \t]*(.*?)[ \t`*]*$/gm)].map((found) => found[1]))];
+  if (!named.length) return { why: 'its brief has no Target: line.' };
+  if (named.length > 1) return { why: `its brief names more than one target: ${named.join('; ')}.` };
+  const parts = /^(?:"([^"]+)"|'([^']+)'|(.+?))\s+(\S+)$/.exec(named[0]);
+  if (!parts) return { why: `its Target: line names no checkout and branch: ${named[0]}` };
+  const directory = gitBashDirectory(pathTools.resolve(String(hookPayload.cwd || ''), parts[1] || parts[2] || parts[3]), 'Bash');
+  const here = fileSystem.statSync(directory, { throwIfNoEntry: false })?.isDirectory() ? checkoutOf(directory, 3000) : null;
+  if (!here) return { why: `its Target: line names ${directory},\nwhich is not a git checkout.` };
+  const tip = git(here.root, ['rev-parse', '-q', '--verify', `refs/heads/${parts[4]}`]).output.trim();
+  if (!tip) return { why: `its Target: line names branch ${parts[4]},\nwhich ${here.root} does not have.` };
+  return { target: { forge: here.forge, host: here.host, repo: here.repo, branch: parts[4], tip, directory: here.root } };
+}
+
+// A reviewer runs for the branch its brief names; a third round on that branch needs the user. The tip at launch is
+// kept, so record credits the tip that was reviewed.
+function reviewerLaunch(hookPayload, sessionId) {
   if (String((hookPayload.tool_input || {}).subagent_type || '') !== REVIEWER_TYPE) return null;
-  const target = reviewTarget(hookPayload);
-  if (target.failure) return null; // nothing to count against; the pull request gate still weighs the branch
-  const state = loadFile(branchFile(target.repo, target.branch));
-  const rounds = state.rounds || 0;
-  if (rounds < roundsAllowed(state)) return null;
-  logDecision(sessionId, { decision: 'deny-round', repo: target.repo, branch: target.branch, rounds });
-  return preToolAnswer('deny', sections(`Not started: review round ${rounds + 1}\nRepository: ${target.repo}\nBranch: ${target.branch}`,
-    `Why: ${rounds} review rounds have run on this branch; one more needs the user.`,
-    'Choices:\n  1. Stop, and give the user the findings still open.\n'
-    + '  2. Run one more round: the user says so, or types /blastradius:round',
-    'For Claude:\n'
-    + '  Stop and tell the user the open findings and the two choices.\n'
-    + '  Ask for another round only after the user says so in their own words. Then:\n'
-    + '  - first write one line naming the action, for example:\n'
-    + '    "You asked for another review, so I am sending blastradius\'s round;\n'
-    + '    you will be asked to confirm."\n'
-    + '  - then send, as the whole command:\n'
-    + `      node "${__filename}" control round\n`
-    + '  The user then confirms at the prompt.'));
+  const found = briefTarget(hookPayload);
+  if (!found.target) {
+    logDecision(sessionId, { decision: 'deny-no-target', target: '' });
+    const listed = numberedTargets(loadSession(sessionId).weighed);
+    return preToolAnswer('deny', sections('Not started: blastradius:reviewer', `Why: ${found.why}`,
+      listed ? `Branches weighed this session:\n${listed}` : 'No branch has been weighed this session.',
+      'For Claude:\n  Add one line to the brief naming the checkout and branch to review,\n'
+      + '  then launch it again. The review is recorded for that branch only:\n    Target: <checkout> <branch>'));
+  }
+  const target = found.target;
+  const number = noteBranch(sessionId, target, weigh(target.directory, target.branch));
+  const state = loadFile(branchFile(target));
+  const rounds = countOf(state.rounds);
+  if (rounds >= roundsAllowed(state)) {
+    logDecision(sessionId, { decision: 'deny-round', ...targetFields(target), rounds });
+    return preToolAnswer('deny', sections(`Not started: review round ${rounds + 1}\n${targetLines(target)}`,
+      `Why: ${rounds} review rounds have run on this branch; one more needs the user.`,
+      'Choices:\n  1. Stop, and give the user the findings still open.\n'
+      + `  2. Run one more round: the user says so, or types /blastradius:round ${number}`,
+      'For Claude:\n'
+      + '  Stop and tell the user the open findings and the two choices.\n'
+      + '  Ask for another round only after the user says so in their own words. Then:\n'
+      + '  - first write one line naming the action, for example:\n'
+      + '    "You asked for another review, so I am sending blastradius\'s round;\n'
+      + '    you will be asked to confirm."\n'
+      + '  - then send, as the whole command:\n'
+      + `      node "${__filename}" control round ${number}\n`
+      + '  The user then confirms at the prompt.'));
+  }
+  const callId = String(hookPayload.tool_use_id || '');
+  if (callId) {
+    updateSession(sessionId, (latest) => {
+      latest.review_calls = Object.fromEntries(Object.entries({ ...(latest.review_calls || {}), [callId]: target.tip }).slice(-20));
+    });
+  }
+  return null;
 }
 
 // ------------------------------------------------------------------ reminders
@@ -603,7 +744,7 @@ const EDIT_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
 function remind(hookPayload) {
   const sessionId = String(hookPayload.session_id || '');
   const state = loadSession(sessionId);
-  if (state.off) return null;
+  if (isOff(state)) return null;
   const toolName = String(hookPayload.tool_name || '');
   const repo = repoRoot(String(hookPayload.cwd || ''));
   const weight = repo ? weigh(repo) : null;
@@ -632,7 +773,7 @@ function record(hookPayload) {
   const pending = (session.control_calls || {})[String(hookPayload.tool_use_id || '')];
   if (pending) { // the gate answered this very call; for off, review-ok and round the user confirmed it
     updateSession(sessionId, (latest) => { delete (latest.control_calls || {})[hookPayload.tool_use_id]; });
-    const outcome = runAction(pending.action, hookPayload, sessionId, pending);
+    const outcome = runAction(pending.action, hookPayload, sessionId, { pinned: pending.target });
     return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: `blastradius ${pending.action} (${clockTime()}): ${outcome}` } };
   }
   if (controlCall(hookPayload)) {
@@ -641,33 +782,52 @@ function record(hookPayload) {
   }
   const toolName = String(hookPayload.tool_name || '');
   if ((toolName !== 'Agent' && toolName !== 'Task') || String((hookPayload.tool_input || {}).subagent_type || '') !== REVIEWER_TYPE) return null;
-  if (session.off) return null;
+  if (isOff(session)) return null;
   const toolResponse = hookPayload.tool_response || {};
   if (toolResponse.status === 'async_launched') {
     return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'blastradius did not record this review: it runs in '
       + 'the background, so its report is not here. Run the reviewer in the foreground.' } };
   }
-  const target = reviewTarget(hookPayload);
-  if (target.failure) return null;
-  const counted = reportHasFields(agentReport(toolResponse)) || (session.reviewed_agents || []).includes(String(toolResponse.agentId || ''));
-  const state = updateFile(branchFile(target.repo, target.branch), (latest) => {
-    latest.rounds = (latest.rounds || 0) + 1;
-    if (counted) latest.reviewed_tips = [...new Set([...(latest.reviewed_tips || []), target.tip])].slice(-20);
+  const found = briefTarget(hookPayload);
+  if (!found.target) {
+    logDecision(sessionId, { decision: 'review-not-recorded', target: '' });
+    return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: `blastradius did not record this review: ${found.why}` } };
+  }
+  const target = found.target;
+  const callId = String(hookPayload.tool_use_id || '');
+  const stored = callId ? (session.review_calls || {})[callId] : undefined;
+  const launchedAt = isTip(stored) ? stored : '';
+  if (stored !== undefined) updateSession(sessionId, (latest) => { delete (latest.review_calls || {})[callId]; });
+  const moved = Boolean(launchedAt) && launchedAt !== target.tip;
+  const agentId = String(toolResponse.agentId || '');
+  const counted = Boolean(launchedAt) && !moved
+    && (reportHasFields(agentReport(toolResponse)) || (Boolean(agentId) && listOf(session.reviewed_agents).includes(agentId)));
+  const state = updateFile(branchFile(target), (latest) => {
+    latest.rounds = countOf(latest.rounds) + 1;
+    if (counted) latest.reviewed_tips = [...new Set([...listOf(latest.reviewed_tips), target.tip])].slice(-20);
   });
-  logDecision(sessionId, { decision: counted ? 'review-recorded' : 'review-not-counted', repo: target.repo, tip: target.tip, rounds: state.rounds });
-  const note = counted
-    ? `blastradius recorded this review for tip ${target.tip.slice(0, 7)} of ${target.branch} (round ${state.rounds} of ${roundsAllowed(state)}).`
-    : `blastradius did not count this review: its report has no Necessity: and Sizing: lines. Round ${state.rounds} of ${roundsAllowed(state)} is used.`;
-  return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: note } };
+  logDecision(sessionId, { decision: counted ? 'review-recorded' : 'review-not-counted', ...targetFields(target), tip: target.tip, rounds: state.rounds });
+  const round = `Round ${state.rounds} of ${roundsAllowed(state)} is used.`;
+  let note = `blastradius did not count this review: its report has no Necessity: and Sizing: lines. ${round}`;
+  // With no tip kept at launch (blastradius off then, the gate disabled, a hook timeout), which tip was read is unknown.
+  if (!launchedAt) {
+    note = `blastradius did not count this review: the gate did not see it start, so the tip it read is unknown${
+      reportHasFields(agentReport(toolResponse)) ? '' : ', and its report has no Necessity: and Sizing: lines'}. Run the reviewer again. ${round}`;
+  }
+  if (!callId) note = `blastradius did not count this review: the call has no tool_use_id, so blastradius cannot tie the review to a tip. ${round}`;
+  if (moved) note = `blastradius did not count this review: ${target.branch} moved from ${launchedAt.slice(0, 7)} to ${shortTip(target)} while it ran. ${round}`;
+  if (counted) note = `blastradius recorded this review for tip ${shortTip(target)} (round ${state.rounds} of ${roundsAllowed(state)}).`;
+  return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: `${note}\n${targetLines(target)}` } };
 }
 
 // The reviewer's report must state necessity and sizing; it is kept going once when it does not.
 function reviewer(hookPayload) {
   if (String(hookPayload.agent_type || '') !== REVIEWER_TYPE) return null;
   const sessionId = String(hookPayload.session_id || '');
-  if (loadSession(sessionId).off) return null;
+  if (isOff(loadSession(sessionId))) return null;
   if (reportHasFields(String(hookPayload.last_assistant_message || ''))) {
-    updateSession(sessionId, (latest) => { latest.reviewed_agents = [...(latest.reviewed_agents || []), String(hookPayload.agent_id || '')].slice(-50); });
+    const agentId = String(hookPayload.agent_id || '');
+    if (agentId) updateSession(sessionId, (latest) => { latest.reviewed_agents = [...listOf(latest.reviewed_agents), agentId].slice(-50); });
     return null;
   }
   if (hookPayload.stop_hook_active) return null;
@@ -694,61 +854,82 @@ function skillCore(skillFile = SKILL_FILE) {
 }
 
 function session(hookPayload) {
-  if (loadSession(String(hookPayload.session_id || '')).off) return null;
+  if (isOff(loadSession(String(hookPayload.session_id || '')))) return null;
   const core = skillCore();
   return core ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: core } } : null;
 }
 
 function subagent(hookPayload) {
   const core = skillCore();
-  if (!core || loadSession(String(hookPayload.session_id || '')).off) return null;
+  if (!core || isOff(loadSession(String(hookPayload.session_id || '')))) return null;
   return { hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: core } };
 }
 
 function statusReport(hookPayload, sessionId) {
   const state = loadSession(sessionId);
-  const lines = [`blastradius is ${state.off || gateMode() === 'off' ? 'OFF' : 'ON'} for this session${gateMode() === 'remind' ? ' (remind only: nothing is blocked)' : ''}.`];
-  const repo = repoRoot(String(hookPayload.cwd || ''));
-  if (!repo) return lines.join('\n');
-  const weight = weigh(repo);
-  if (weight.failure) return [...lines, `Could not weigh ${repo}:`, ...weight.failure.map((line) => `  ${line}`)].join('\n');
-  return [...lines, `Repository: ${repo}`, `Branch: ${weight.branch} (tip ${shortTip(weight)})`, '', weightSection(weight), '',
-    weight.isHeavy ? reviewSection(weight) : 'Review: not needed for a light branch.'].join('\n');
+  const lines = [`blastradius is ${isOff(state) || gateMode() === 'off' ? 'OFF' : 'ON'} for this session${gateMode() === 'remind' ? ' (remind only: nothing is blocked)' : ''}.`];
+  const here = checkoutOf(String(hookPayload.cwd || ''), 3000);
+  const weight = here ? weigh(here.root) : null;
+  if (weight && weight.failure) lines.push(`Could not weigh ${here.root}:`, ...weight.failure.map((line) => `  ${line}`));
+  else if (weight) {
+    const target = { forge: here.forge, host: here.host, repo: here.repo, branch: weight.branch, tip: weight.tip, directory: here.root };
+    lines.push(targetLines(target), '', weightSection(weight), '', weight.isHeavy ? reviewSection(target) : 'Review: not needed for a light branch.');
+  }
+  const weighed = refusedTargets(state.weighed).map((entry) => `${numberedTargets([entry])}\n   Weight: ${entry.weight || 'not read'}; `
+    + `${reviewedAtTip(entry) ? 'review recorded for this tip' : 'no review recorded for this tip'}`);
+  if (weighed.length) lines.push('', `Weighed this session (blastradius review ok <n> or round ok <n> picks one):\n${weighed.join('\n')}`);
+  return lines.join('\n');
 }
 
-// off, on, reset, review-ok and round; a repeat changes nothing and says so.
-function runAction(action, hookPayload, sessionId, pending = {}) {
+// off, on, reset, review-ok and round; a repeat changes nothing and says so. `chosen` is review-ok's or round's
+// choice: { pinned } from the control form, or { choice } (a number, or '') typed by the user.
+function runAction(action, hookPayload, sessionId, chosen = {}) {
+  if (NUMBERED_ACTIONS.includes(action)) return branchAction(action, sessionId, chosen);
   logDecision(sessionId, { decision: `user-${action}` });
   const state = loadSession(sessionId);
   if (action === 'status') return statusReport(hookPayload, sessionId);
   if (action === 'off') {
-    if (state.off) return `blastradius was already OFF, since ${state.off_at}. Nothing changed.`;
+    if (isOff(state)) return `blastradius was already OFF, since ${state.off_at}. Nothing changed.`;
     updateSession(sessionId, (latest) => { latest.off = true; latest.off_at = clockTime(); });
     return 'blastradius is OFF for this session.\nType /blastradius:on to turn it back on.';
   }
   if (action === 'on') {
-    if (!state.off) return 'blastradius was already ON. Nothing changed.';
+    if (!isOff(state)) return 'blastradius was already ON. Nothing changed.';
     updateSession(sessionId, (latest) => { delete latest.off; delete latest.off_at; });
     return 'blastradius is ON again for this session.';
   }
   if (action === 'reset') {
     updateSession(sessionId, (latest) => { for (const key of Object.keys(latest)) delete latest[key]; });
-    return `blastradius is ON${state.off ? ' again' : ''}. This session's blastradius state is cleared.`;
+    return `blastradius is ON${isOff(state) ? ' again' : ''}. This session's blastradius state is cleared.`;
   }
-  const target = pending.repo ? pending : reviewTarget(hookPayload);
-  if (target.failure) return `Nothing changed: ${target.failure.join(' ')}`;
-  const where = `${target.branch} (tip ${target.tip.slice(0, 7)})`;
+  return '';
+}
+
+// review-ok and round, for one branch weighed this session: the one the control form pinned, else the one chosen.
+// The answer names it in full. review-ok covers the tip the list shows, not one the branch has moved to since.
+function branchAction(action, sessionId, { pinned, choice } = {}) {
+  const state = loadSession(sessionId);
+  const chosen = pinned ? { target: pinned } : chooseBranch(state, choice);
+  logDecision(sessionId, { decision: `user-${action}`, ...targetFields(chosen.target), ...(chosen.target ? { tip: chosen.target.tip } : {}) });
+  if (!chosen.target) {
+    return [`Nothing ${action === 'round' ? 'allowed' : 'accepted'}: ${chosen.why}`, numberedTargets(chosen.list),
+      chosen.list.length ? `To choose, type blastradius ${action === 'round' ? 'round ok' : 'review ok'} <n> or /blastradius:${action} <n>.` : '']
+      .filter(Boolean).join('\n');
+  }
+  const target = chosen.target;
   if (action === 'review-ok') {
-    const before = loadFile(branchFile(target.repo, target.branch));
-    if ((before.user_ok_tips || []).includes(target.tip)) return `Already accepted: ${where} counts as reviewed. Nothing changed.`;
-    updateFile(branchFile(target.repo, target.branch), (latest) => { latest.user_ok_tips = [...(latest.user_ok_tips || []), target.tip].slice(-20); });
-    return `Accepted: ${where} counts as reviewed, by your say-so.\nA new commit needs a review again.`;
+    if (listOf(loadFile(branchFile(target)).user_ok_tips).includes(target.tip)) {
+      return `Already accepted: the tip below counts as reviewed. Nothing changed.\n${targetLines(target)}`;
+    }
+    updateFile(branchFile(target), (latest) => { latest.user_ok_tips = [...listOf(latest.user_ok_tips), target.tip].slice(-20); });
+    return `Accepted: the tip below counts as reviewed, by your say-so.\n${targetLines(target)}\nA new commit needs a review again.`;
   }
-  const recent = state.round_granted && state.round_granted.key === `${target.repo}|${target.branch}` && Date.now() - state.round_granted.epoch < 60000;
-  if (recent) return `Already allowed at ${state.round_granted.clock}. Nothing changed: a repeat within a minute adds no round.`;
-  const after = updateFile(branchFile(target.repo, target.branch), (latest) => { latest.extra_rounds = (latest.extra_rounds || 0) + 1; });
-  updateSession(sessionId, (latest) => { latest.round_granted = { key: `${target.repo}|${target.branch}`, clock: clockTime(), epoch: Date.now() }; });
-  return `Allowed: one more review round on ${target.branch} (${after.rounds || 0} run, ${roundsAllowed(after)} allowed).`;
+  const key = branchKey(target);
+  const recent = state.round_granted && state.round_granted.key === key && Date.now() - state.round_granted.epoch < 60000;
+  if (recent) return `Already allowed at ${state.round_granted.clock}. Nothing changed: a repeat within a minute adds no round.\n${targetLines(target)}`;
+  const after = updateFile(branchFile(target), (latest) => { latest.extra_rounds = countOf(latest.extra_rounds) + 1; });
+  updateSession(sessionId, (latest) => { latest.round_granted = { key, clock: clockTime(), epoch: Date.now() }; });
+  return `Allowed: one more review round on the branch below (${countOf(after.rounds)} run, ${roundsAllowed(after)} allowed).\n${targetLines(target)}`;
 }
 
 const ALL_ACTIONS = [...READ_ONLY_ACTIONS, ...LOOSENING_ACTIONS];
@@ -760,21 +941,22 @@ function expand(hookPayload) {
   const named = /^blastradius:([a-z-]+)$/.exec(String(hookPayload.command_name || ''));
   if (!named || !ALL_ACTIONS.includes(named[1])) return null;
   const sessionId = String(hookPayload.session_id || '');
-  const outcome = runAction(named[1], hookPayload, sessionId);
+  const outcome = runAction(named[1], hookPayload, sessionId, { choice: String(hookPayload.command_args || '').trim() });
   return { hookSpecificOutput: { hookEventName: 'UserPromptExpansion',
     additionalContext: `blastradius /blastradius:${named[1]} (${clockTime()}): ${outcome}\nHandled by blastradius when the user typed the command.` } };
 }
 
 function prompt(hookPayload) {
   const sessionId = String(hookPayload.session_id || '');
-  const typed = /^\s*blastradius\s+(status|on|off|reset|review\s+ok|round\s+ok)\s*[.!]?\s*$/i.exec(String(hookPayload.prompt || ''));
+  const typed = /^\s*blastradius\s+(status|on|off|reset|review\s+ok|round\s+ok)(?:\s+(\d+))?\s*[.!]?\s*$/i.exec(String(hookPayload.prompt || ''));
   if (!typed) {
     pruneOldState();
     updateSession(sessionId, (latest) => { latest.turn = (latest.turn || 0) + 1; });
     return null;
   }
   const commandWord = typed[1].toLowerCase().split(/\s+/).join(' ');
-  const outcome = runAction(TYPED_ACTIONS[commandWord], hookPayload, sessionId);
+  if (typed[2] && !NUMBERED_ACTIONS.includes(TYPED_ACTIONS[commandWord])) return null; // a number elsewhere makes it a message to Claude
+  const outcome = runAction(TYPED_ACTIONS[commandWord], hookPayload, sessionId, { choice: typed[2] || '' });
   // Claude Code shows a UserPromptSubmit block under its own "blocked by hook" label; this text says what happened.
   const message = `blastradius ${commandWord} (${clockTime()}): ${outcome}\nHandled by blastradius; nothing was sent to Claude.`;
   return { decision: 'block', reason: message, hookSpecificOutput: { hookEventName: 'UserPromptSubmit', suppressOriginalPrompt: true } };
@@ -832,4 +1014,4 @@ if (require.main === module && process.argv[2] === 'control') {
 }
 
 module.exports = { main, ROLES, gate, remind, record, reviewer, session, subagent, prompt, expand, skillCore, weigh, pathLists,
-  globPattern, writeReason, loadSession, updateSession, loadFile, branchFile, stateDir, CORE_CHARACTER_CAP, REVIEWER_TYPE };
+  globPattern, writeReason, loadSession, updateSession, loadFile, branchFile, branchKey, stateDir, CORE_CHARACTER_CAP, REVIEWER_TYPE };

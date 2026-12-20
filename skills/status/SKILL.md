@@ -1,6 +1,6 @@
 ---
 name: status
-description: Shows whether blastradius is on for this session, the branch's weight with the reason for each heavy path, and whether a review is recorded for its tip. Use when the user asks what blastradius makes of the change.
+description: Shows whether blastradius is on for this session, the current branch's weight with the reason for each heavy path, whether a review is recorded for its tip, and the numbered list of branches weighed this session. Use when the user asks what blastradius makes of the change.
 ---
 
 # blastradius status

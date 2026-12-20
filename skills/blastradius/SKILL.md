@@ -169,8 +169,12 @@ minimal *reach*.
 ## What the hooks check
 
 The plugin's hooks weigh a branch from the paths it changes, against its merge
-base with the default branch, including staged, unstaged and untracked files.
-They read the two lists below from this file.
+base with the default branch: the commits always count, uncommitted work on
+the checked-out branch counts on top, and a remote's copy of the branch is
+weighed as well, or refused when it holds commits the branch lacks. The branch is the one a pull or merge
+request targets: its source branch where the command names one, else the
+current branch of the checkout the command runs in. They read the two lists
+below from this file.
 
 A path that matches the heavy list is heavy, with that list's reason. A path
 the light list does not cover is heavy too, because nothing shows it light.
@@ -298,10 +302,13 @@ process and never lightens it. Light changes share one branch only when each
 passes the five with the branch's first change as host; a change the user asked
 for separately gets its own branch.
 
-A hook weighs the branch from its changed paths. It cannot see the last three
-heavy entries; you weigh those. A pull or merge request on a heavy branch is
-denied until a review is recorded for the branch's current tip. Run the
-`blastradius:reviewer` agent in the foreground. Its report must carry
+A hook weighs the branch a pull or merge request targets, in the checkout its
+command runs in, from its changed paths. It cannot see the last three heavy
+entries; you weigh those. A pull or merge request on a heavy branch is denied
+until a review is recorded for the branch's current tip. Run the
+`blastradius:reviewer` agent in the foreground, with the line the denial
+prints in its brief: `Target: <checkout> <branch>`. The review is recorded for
+that branch only; a launch without the line is refused. Its report must carry
 `Necessity:` and `Sizing:` lines. A third review round on one branch needs the
 user.
 
@@ -322,6 +329,10 @@ whole command, alone, with nothing chained to it:
 - `status` and `on` run at once.
 - `off`, `review-ok` (count this tip as reviewed without a review) and `round`
   (one more review round) wait for the user to confirm at Claude Code's prompt.
+  `review-ok` and `round` apply to one branch weighed this session: send the
+  number the denial gives, `control review-ok <n>`. Without one, and with
+  several branches listed, nothing is asked and the numbered list comes back
+  to show the user.
 
 Before every one of those three, write one line naming the action, the reason
 and the prompt to come. For example: "You asked to skip the review, so I am
