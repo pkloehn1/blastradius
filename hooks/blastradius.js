@@ -70,6 +70,8 @@ function branchKey(target) {
 // A stored list or count as the hook wrote it, else empty: a string of tips would match a tip as a substring.
 const listOf = (value) => (Array.isArray(value) ? value : []);
 const countOf = (value) => (Number.isInteger(value) && value >= 0 ? value : 0);
+// Each distinct remote copy of a branch costs git calls on every gated call; past this many, stale remotes are likelier.
+const MAX_REMOTE_COPIES = 8;
 // off is stored as true; anything else, a string "false" included, leaves blastradius on.
 const isOff = (state) => state.off === true;
 const isTip = (value) => typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value);
@@ -261,7 +263,7 @@ function nameStatus(output) {
 // default branch. A request publishes commits, so the commits always count; for the checked-out branch, the staged,
 // unstaged and untracked changes count as well, never in their place. A configured remote's copy of the branch may
 // be what the forge reads: one the branch is ahead of counts too, and one holding commits the branch lacks (behind,
-// or diverged by an amend or rebase after a push) is a failure, since its weight here would be a guess. Returns the
+// or diverged) is a failure, since its weight here would be a guess. Each copy is read from its own merge base. Returns the
 // weight, or the failure lines when git cannot say. `detached` marks a HEAD on no branch, which no request can come from.
 function weigh(repo, branch = '') {
   const tipResult = git(repo, ['rev-parse', '-q', '--verify', branch ? `refs/heads/${branch}` : 'HEAD']);
@@ -282,18 +284,32 @@ function weigh(repo, branch = '') {
   const copies = git(repo, ['for-each-ref', '--format=%(objectname) %(refname)', 'refs/remotes']).output.split(/\r?\n/)
     .map((line) => /^(\S+) refs\/remotes\/(.+)$/.exec(line)).filter(Boolean)
     .map(([, commit, shortName]) => ({ commit, shortName, remote: shortName.slice(0, shortName.length - name.length - 1) }))
-    .filter((copy) => copy.shortName.endsWith(`/${name}`) && remotes.has(copy.remote) && copy.commit !== tip);
-  for (const copy of copies) {
-    if (git(repo, ['merge-base', '--is-ancestor', copy.commit, tip]).status === 0) continue;
-    if (git(repo, ['merge-base', '--is-ancestor', tip, copy.commit]).status === 0) {
-      return { failure: [`${copy.shortName} has commits the checkout's ${name} does not,`, 'and the forge may read that copy.',
-        'Fix: pull, then try again.'] };
-    }
-    return { failure: [`${copy.shortName} holds an earlier copy of ${name}: the branch was`, 'amended or rebased after it was pushed, and the forge still holds',
-      'that copy. The request can be created once the branch has been pushed again.'] };
+    .filter((copy) => copy.shortName.endsWith(`/${name}`) && remotes.has(copy.remote) && copy.commit !== tip)
+    .filter((copy, index, all) => all.findIndex((other) => other.commit === copy.commit) === index);
+  if (copies.length > MAX_REMOTE_COPIES) {
+    return { failure: [`${copies.length} remote copies of ${name} hold different commits, more than the ${MAX_REMOTE_COPIES}`,
+      'blastradius reads. Fix: prune stale remotes (git remote prune <remote>, or remove', 'remotes no longer used), then try again.'] };
   }
-  const reads = [[mergeBase.output.trim(), tip], ...copies.map((copy) => [mergeBase.output.trim(), copy.commit]),
-    ...(checkedOut ? [[mergeBase.output.trim()]] : [])];
+  const reads = [[mergeBase.output.trim(), tip]];
+  for (const copy of copies) {
+    const ahead = git(repo, ['merge-base', '--is-ancestor', copy.commit, tip]);
+    if (ahead.status !== 0 && ahead.status !== 1) return { failure: gitFailure(ahead, `comparing ${copy.shortName} with ${name}`) };
+    if (ahead.status === 1) {
+      const behind = git(repo, ['merge-base', '--is-ancestor', tip, copy.commit]);
+      if (behind.status !== 0 && behind.status !== 1) return { failure: gitFailure(behind, `comparing ${name} with ${copy.shortName}`) };
+      if (behind.status === 0) {
+        return { failure: [`${copy.shortName} has commits the checkout's ${name} does not,`, 'and the forge may read that copy.',
+          'Fix: pull, then try again.'] };
+      }
+      return { failure: [`${copy.shortName} has diverged from ${name}: an amend or rebase after a push,`,
+        'or commits pushed by someone else. The request can be created once the two agree.'] };
+    }
+    // Its own merge base, so commits the branch took from the default branch after the push are not counted as its change.
+    const copyBase = git(repo, ['merge-base', copy.commit, base.ref]);
+    if (copyBase.status !== 0) return { failure: gitFailure(copyBase, `finding where ${copy.shortName} left ${base.ref}`) };
+    reads.push([copyBase.output.trim(), copy.commit]);
+  }
+  if (checkedOut) reads.push([mergeBase.output.trim()]);
   const changes = [];
   for (const range of reads) {
     const changed = git(repo, ['diff', '--name-status', '-M', '-z', ...range, '--']);
@@ -794,7 +810,10 @@ function record(hookPayload) {
   const round = `Round ${state.rounds} of ${roundsAllowed(state)} is used.`;
   let note = `blastradius did not count this review: its report has no Necessity: and Sizing: lines. ${round}`;
   // With no tip kept at launch (blastradius off then, the gate disabled, a hook timeout), which tip was read is unknown.
-  if (!launchedAt) note = `blastradius did not count this review: the gate did not see it start, so the tip it read is unknown. Run the reviewer again. ${round}`;
+  if (!launchedAt) {
+    note = `blastradius did not count this review: the gate did not see it start, so the tip it read is unknown${
+      reportHasFields(agentReport(toolResponse)) ? '' : ', and its report has no Necessity: and Sizing: lines'}. Run the reviewer again. ${round}`;
+  }
   if (!callId) note = `blastradius did not count this review: the call has no tool_use_id, so blastradius cannot tie the review to a tip. ${round}`;
   if (moved) note = `blastradius did not count this review: ${target.branch} moved from ${launchedAt.slice(0, 7)} to ${shortTip(target)} while it ran. ${round}`;
   if (counted) note = `blastradius recorded this review for tip ${shortTip(target)} (round ${state.rounds} of ${roundsAllowed(state)}).`;

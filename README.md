@@ -207,11 +207,12 @@ When git cannot say, the creation is denied with the real cause and its fix:
 - not a git repository;
 - a branch the checkout does not have;
 - a branch whose copy on any configured remote is ahead of it: "Fix: pull";
-- a branch whose remote copy has diverged from it (amended or rebased after a
-  push): the forge still holds the earlier copy, so the request waits until
-  the branch has been pushed again;
-- when the checkout is ahead of a remote copy, the commits that copy holds are
-  weighed too;
+- a branch whose remote copy has diverged from it (an amend or rebase after a
+  push, or commits pushed by someone else): the request waits until the two
+  agree;
+- more than 8 distinct remote copies of the branch: prune stale remotes;
+- when the checkout is ahead of a remote copy, the commits that copy holds,
+  from that copy's own merge base, are weighed too;
 - git's own first line of error.
 
 ### The reviewer agent (`agents/reviewer.md`, `gate`, `reviewer`)

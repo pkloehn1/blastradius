@@ -477,7 +477,7 @@ test('origin\'s copy of the branch: commits the checkout lacks are refused; comm
   gitIn(repo, 'push', '-q', 'origin', 'feat/heavy:docs/light');
   gitIn(repo, 'fetch', '-q', 'origin');
   const pushedOver = reasonOf(blastradius.gate(toolPayload('gh pr create --head docs/light -t x', 'origin-copy', repo)));
-  assert.match(pushedOver, /origin\/docs\/light holds an earlier copy of docs\/light/, 'neither holds the other: diverged');
+  assert.match(pushedOver, /origin\/docs\/light has diverged from docs\/light/, 'neither holds the other: diverged');
   gitIn(repo, 'push', '-q', 'origin', 'feat/heavy'); // origin holds the heavy commit
   gitIn(repo, 'revert', '--no-edit', 'HEAD');
   commit(repo, { 'docs/b.md': 'b\n' }); // locally light again, ahead of origin
@@ -493,8 +493,8 @@ test('every remote\'s copy of the branch counts: behind means pull, diverged mea
   gitIn(repo, 'push', '-q', 'upstream', 'feat/heavy:docs/light');
   const request = () => reasonOf(blastradius.gate(toolPayload('gh pr create --head docs/light -t x', 'every-remote', repo)));
   const diverged = request();
-  assert.match(diverged, /upstream\/docs\/light holds an earlier copy of docs\/light/);
-  assert.match(diverged, /once the branch has been pushed again/);
+  assert.match(diverged, /upstream\/docs\/light has diverged from docs\/light: an amend or rebase after a push,\s+or commits pushed by someone else\./);
+  assert.match(diverged, /The request can be created once the two agree\./);
   assert.doesNotMatch(diverged, /Fix: pull|\bpush (?:the|it)\b/);
   gitIn(repo, 'switch', '-q', 'docs/light');
   commit(repo, { 'src/app.js': 'module.exports = 3;\n' }, 'heavy on top');
@@ -503,6 +503,58 @@ test('every remote\'s copy of the branch counts: behind means pull, diverged mea
   const behind = request();
   assert.match(behind, /upstream\/docs\/light has commits the checkout's docs\/light does not/);
   assert.match(behind, /Fix: pull, then try again\./);
+});
+
+test('a remote copy is weighed from its own merge base: main merged into a light branch does not make it heavy', () => {
+  const repo = makeRepo('merged-main', 'docs/light');
+  commit(repo, { 'docs/a.md': 'a\n' });
+  gitIn(repo, 'push', '-q', 'origin', 'docs/light'); // pushed early, while light
+  gitIn(repo, 'switch', '-q', 'main');
+  commit(repo, { '.github/workflows/ci.yml': 'on: push\n' }, 'main gains a CI file');
+  gitIn(repo, 'push', '-q', 'origin', 'main');
+  gitIn(repo, 'switch', '-q', 'docs/light');
+  gitIn(repo, 'merge', '-q', '--no-edit', 'main');
+  assert.equal(outcome(createRequest('merged-main', repo)), 'silent', 'main\'s CI file is not the branch\'s change');
+});
+
+test('remote copies are read once per commit, and too many distinct ones are refused', () => {
+  const repo = makeRepo('many-remotes', 'docs/light');
+  const url = gitIn(repo, 'remote', 'get-url', 'origin').trim();
+  for (let index = 0; index < 9; index += 1) commit(repo, { [`docs/${index}.md`]: `${index}\n` }, `docs ${index}`);
+  commit(repo, { 'docs/last.md': 'last\n' });
+  const shared = gitIn(repo, 'rev-parse', 'HEAD~1').trim();
+  for (let index = 0; index < 9; index += 1) {
+    gitIn(repo, 'remote', 'add', `mirror${index}`, url);
+    gitIn(repo, 'update-ref', `refs/remotes/mirror${index}/docs/light`, shared);
+  }
+  assert.equal(outcome(createRequest('many-remotes', repo)), 'silent', 'nine remotes holding one older commit are one copy');
+  for (let index = 0; index < 9; index += 1) {
+    gitIn(repo, 'update-ref', `refs/remotes/mirror${index}/docs/light`, gitIn(repo, 'rev-parse', `HEAD~${index + 1}`).trim());
+  }
+  const refused = reasonOf(createRequest('many-remotes', repo));
+  assert.match(refused, /9 remote copies of docs\/light hold different commits/);
+  assert.match(refused, /prune/);
+});
+
+test('an ancestry check git cannot answer is a git failure, not a divergence', () => {
+  const repo = makeRepo('broken-copy', 'docs/light');
+  commit(repo, { 'docs/a.md': 'a\n' });
+  const parent = gitIn(repo, 'commit-tree', '-m', 'lost parent', `${gitIn(repo, 'rev-parse', 'HEAD').trim()}^{tree}`).trim();
+  const child = gitIn(repo, 'commit-tree', '-p', parent, '-m', 'copy', `${gitIn(repo, 'rev-parse', 'HEAD').trim()}^{tree}`).trim();
+  gitIn(repo, 'remote', 'add', 'upstream', gitIn(repo, 'remote', 'get-url', 'origin').trim());
+  gitIn(repo, 'update-ref', 'refs/remotes/upstream/docs/light', child);
+  fileSystem.rmSync(pathTools.join(repo, '.git', 'objects', parent.slice(0, 2), parent.slice(2)), { force: true });
+  const reason = reasonOf(createRequest('broken-copy', repo));
+  assert.match(reason, /git failed while/);
+  assert.doesNotMatch(reason, /diverged/);
+});
+
+test('a review with no launch tip and no report fields says both', () => {
+  const repo = makeRepo('both-missing');
+  commit(repo, { 'src/app.js': 'module.exports = 2;\n' });
+  const note = contextOf(blastradius.record(finishedReview(agentPayload('both-missing', repo), 'no fields')));
+  assert.match(note, /the gate did not see it start/);
+  assert.match(note, /no Necessity: and Sizing: lines/);
 });
 
 test('session state is read strictly: a stored off of "false" does not switch the gate off', () => {

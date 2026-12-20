@@ -1,5 +1,5 @@
 'use strict';
-// A verbatim copy of lastmile's hooks/lastmile.js (https://github.com/pkloehn1/lastmile) at commit 2df8bf6, from its
+// A verbatim copy of lastmile's hooks/lastmile.js (https://github.com/pkloehn1/lastmile) at commit 0157867, from its
 // `shell parsing` marker up to its `the gate` marker: shell parsing, recognising creations and identity, so
 // blastradius parses a command and names its target as lastmile does, without lastmile installed.
 // The region between the markers is pinned: tests/hooks.test.js fails when it no longer hashes to COPIED_SHA256,
@@ -9,8 +9,8 @@
 const fileSystem = require('node:fs');
 const pathTools = require('node:path');
 
-const COPIED_FROM = '2df8bf6';
-const COPIED_SHA256 = 'b47ac959771a989ac50aa8dce840ae2bb234c9cc93d1399f7c9d7e571bbc5878';
+const COPIED_FROM = '0157867';
+const COPIED_SHA256 = '7e0f7de9f287537c9d2e7736bb8b972b386a06a6fbaddbff0639764d97e10e79';
 
 // >>> copied region begins
 // ------------------------------------------------------------------ shell parsing
@@ -278,9 +278,16 @@ function splitStages(commandText, workingDir, powershell, depth = 0, unresolvedD
     let runsElsewhere = '';
     if (words.length && WRAPPERS.has(programName(words[0]))) {
       const wrapper = programName(words[0]);
+      // command, builtin and time run a cd in this shell; sudo cannot, and the others run a program.
       const position = words.findIndex((word, index) => FORGE_TOOLS.has(programName(word)) || SHELLS.has(programName(word))
-        || (index === 1 && (wrapper === 'command' || wrapper === 'builtin') && CHANGE_DIR.has(programName(word))));
-      const directoryOption = { env: /^(?:-C|--chdir)/, sudo: /^(?:-D|--chdir)/ }[wrapper];
+        || (['command', 'builtin', 'time'].includes(wrapper) && CHANGE_DIR.has(programName(word))
+          && words.slice(1, index).every((option) => option.startsWith('-'))));
+      if (wrapper === 'env') {
+        for (const assignment of words.slice(1, position < 0 ? words.length : position).filter((word) => /^[A-Za-z_]\w*=/.test(word))) {
+          environment[assignment.slice(0, assignment.indexOf('=')).toUpperCase()] = assignment.slice(assignment.indexOf('=') + 1);
+        }
+      }
+      const directoryOption = { env: /^(?:-[A-Za-z]*C|--chdir)/, sudo: /^(?:-[A-Za-z]*D|--chdir)/ }[wrapper];
       if (position > 0 && directoryOption && words.slice(1, position).some((word) => directoryOption.test(word))) {
         runsElsewhere = words.slice(0, position).join(' ');
       }
@@ -403,7 +410,8 @@ function creationsOf(stage) {
     const branchName = position < words.length ? createdBranch(words[position].toLowerCase(), words.slice(position + 1)) : '';
     return branchName ? [{ kind: 'branch', directory, unresolved: elsewhere || unresolved, repoSlug: '', forge: '', branchName, sourceBranch: '' }] : [];
   }
-  const repositoryFlags = flagValues(words, '-R', '--repo');
+  const valueFlags = VALUE_FLAGS[name] || new Set();
+  const repositoryFlags = flagValues(words, '-R', '--repo', valueFlags);
   const repository = oneValue([...repositoryFlags, name === 'gh' ? stage.environment.GH_REPO : '']);
   const plainWords = words.slice(1).filter((word) => !word.startsWith('-')).map((word) => word.toLowerCase());
   const leading = plainWords.slice(0, 2).join(' ');
@@ -418,12 +426,12 @@ function creationsOf(stage) {
   };
   // An issue is never gated: it is the record work starts from, and the branch is where new work starts.
   if (name === 'glab' && leading === 'mr create') {
-    return [{ ...at, kind: 'pull request', forge: at.repoSlug ? 'gitlab' : '', ...withSource(flagValues(words, '-s', '--source-branch')) }];
+    return [{ ...at, kind: 'pull request', forge: at.repoSlug ? 'gitlab' : '', ...withSource(flagValues(words, '-s', '--source-branch', valueFlags)) }];
   }
   if (name !== 'gh') return [];
   const forge = at.repoSlug ? 'github' : '';
   if (leading === 'pr create') { // head may be owner:branch
-    return [{ ...at, kind: 'pull request', forge, ...withSource(flagValues(words, '-H', '--head'), (head) => head.split(':').pop()) }];
+    return [{ ...at, kind: 'pull request', forge, ...withSource(flagValues(words, '-H', '--head', valueFlags), (head) => head.split(':').pop()) }];
   }
   if (leading === 'issue develop') return [{ ...at, kind: 'branch', forge }];
   if (plainWords[0] === 'api') {
@@ -446,28 +454,37 @@ function creationsOf(stage) {
   return [];
 }
 
-// shortcut: the value-taking flags of gh pr create, gh issue develop and glab mr create that agents send; a flag after
-// another value-taking flag is still read as a flag, so add any such flag seen misread.
-const VALUE_FLAGS = new Set(['-t', '--title', '-b', '--body', '-F', '--body-file', '-B', '--base', '-a', '--assignee', '-l', '--label',
-  '-m', '--milestone', '-r', '--reviewer', '-T', '--template', '-p', '--project', '-n', '--name', '--branch-repo', '-d', '--description',
-  '--target-branch', '-R', '--repo', '-H', '--head', '-s', '--source-branch']);
+// shortcut: the value-taking flags of gh pr create and gh issue develop, and of glab mr create, from memory of their
+// documented flags; a flag after a value-taking flag missing here is still read as a flag, so add any seen misread.
+const VALUE_FLAGS = {
+  gh: new Set(['-t', '--title', '-b', '--body', '-F', '--body-file', '-B', '--base', '-a', '--assignee', '-l', '--label', '-m',
+    '--milestone', '-r', '--reviewer', '-T', '--template', '-p', '--project', '--recover', '-n', '--name', '--branch-repo', '-R', '--repo',
+    '-H', '--head']),
+  glab: new Set(['-t', '--title', '-d', '--description', '-b', '--target-branch', '-a', '--assignee', '-l', '--label', '-m', '--milestone',
+    '--reviewer', '-i', '--issue', '--target-project', '--related-issue', '--recover', '-R', '--repo', '-s', '--source-branch']),
+};
 
-// Every value a flag is given, as `-R v`, `-Rv`, `-R=v`, `--repo v` or `--repo=v`. `doubt` is set to a match that may be
-// another flag's value: a joined form after a flag word, an exact form after a value-taking flag, or one holding a space.
-function flagValues(words, short, long) {
+// Every value a flag is given, as `-R v`, `-Rv`, `-R=v`, `--repo v` or `--repo=v`. `doubt` is set to a word that may be
+// another flag's value or hide the flag: a joined form after a flag word, an exact or `=` form after a value-taking
+// flag, a short cluster holding the flag's letter (`-cR`), or a match holding a space.
+function flagValues(words, short, long, valueFlags) {
   const values = [];
   for (let index = 1; index < words.length; index += 1) {
     const [previous, word] = [words[index - 1], words[index]];
     let value;
     if (word === short || word === long) {
       value = words[(index += 1)] || '';
-      if (VALUE_FLAGS.has(previous)) values.doubt = word;
+      if (valueFlags.has(previous)) values.doubt = word;
     } else if (word.startsWith(`${long}=`)) {
       value = word.slice(long.length + 1);
+      if (valueFlags.has(previous)) values.doubt = word;
     } else if (word.startsWith(short)) {
       value = word.slice(short.length).replace(/^=/, '');
       if (previous.startsWith('-') && !previous.includes('=')) values.doubt = word;
-    } else continue;
+    } else {
+      if (/^-[A-Za-z]{2,}/.test(word) && word.includes(short[1])) values.doubt = word;
+      continue;
+    }
     if (/\s/.test(word) || /\s/.test(value)) values.doubt = word;
     values.push(value);
   }
